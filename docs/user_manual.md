@@ -338,6 +338,15 @@ For pre-processed evidence that has already been exported from other tools:
 This is used for:
 - **Windows Event Logs** — Export from EVTX files using standard tools, then upload as JSON.
 - **Volatility 3 Output** — Export process lists, network scans, DLL lists, etc. as JSON.
+- **forensic-triage-harness cases** — On the harness side run `forensic-triage evidencelab-export --case <case> --out <dir>`;
+  it writes `<case>/evidencelab_bundle.json` (every record of the case) and one `<record_type>.json` per type. Upload
+  the bundle with the record type `triage_case` (the `triage` plugin routes each record), or a per-type file with the
+  record type of the same name: `triage_host`, `triage_finding`, `triage_timeline`, `triage_indicator`,
+  `triage_command`, `triage_memory_process`, `triage_memory_connection`, `triage_ask_answer`,
+  `triage_sweep_observation` (the harness `sweep` command's per-file reading: what each file is and does, with each
+  behaviour's quote verified against the bytes, its references and an attention level — a model reading, not a
+  signature hit). Every record keeps the harness fields plus `case` (the harness case: one computer or log source),
+  `source_file` and `timestamp`, which fills the record time the time filters use.
 
 #### EVTX Files (Native Windows Event Logs)
 

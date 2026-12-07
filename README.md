@@ -32,7 +32,7 @@ LLM inference runs on the host via [LM Studio](https://lmstudio.ai/) (OpenAI-com
 - **Sticky Analytics Scrollbar** -- When Analytics results are wider than the viewport, a fixed bottom horizontal scrollbar stays available so analysts can move across result columns without scrolling to the bottom of the table first.
 - **Analytics Request Guarding** -- If you switch tabs or launch a new Analytics query before the previous one finishes, stale results are ignored so an older Correlate response cannot overwrite a newer Browse search.
 - **Windows ATT&CK Mapping Filters** -- The Analytics page can load tactic, technique, and EventID starter filters from the bundled Windows ATT&CK mapping dataset.
-- **Plugin System** -- Evidence types are handled by plugins (`pcap`, `winevt`, `memory`, `threat-hunter`), each with their own ingest handlers, analytics, and prompts.
+- **Plugin System** -- Evidence types are handled by plugins (`pcap`, `winevt`, `memory`, `threat-hunter`, `triage`), each with their own ingest handlers, analytics, and prompts. The `triage` plugin ingests forensic-triage-harness cases (its `evidencelab-export` command writes them as JSON: findings, timelines, indicators, recovered commands, memory process / connection tables, the answers of its `ask` command and the per-file observations of its `sweep` command).
 - **RBAC** -- Role-based access control (admin, case_manager, analyst) with JWT authentication. Admins can manage users, delete evidence, cases, individual tasks, and detection rules from the Admin pages.
 - **Report Generation** -- Structured reports with evidence citations and MITRE ATT&CK mapping.
 - **User Manual** -- Searchable in-app user manual accessible from the sidebar, covering every page and feature.
