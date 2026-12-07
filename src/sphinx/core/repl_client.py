@@ -119,6 +119,50 @@ class ReplClient:
             msg["time_end"] = time_end
         return self._send(msg)
 
+    def triage_run(
+        self,
+        case_id: str,
+        evidence_path: str,
+        evidence_kind: str,
+        *,
+        host_label: str | None = None,
+        run_sweep: bool = False,
+        run_ask: bool = False,
+        use_llm: bool = False,
+        iocs: list[str] | None = None,
+        incident_start: str | None = None,
+        extra_args: list[str] | None = None,
+        job_id: int | None = None,
+        llm_url: str | None = None,
+        llm_model: str | None = None,
+        timeout: int = 7800,
+    ) -> dict[str, Any]:
+        """Run the forensic-triage-harness in the REPL container and ingest its output into the case.
+
+        A full triage of a large image can take a long time; extend the socket timeout. The runner also
+        writes progress and the final status to the background_jobs row, so completion is recorded even
+        if this socket read times out first.
+        """
+        if self._sock:
+            self._sock.settimeout(timeout)
+        msg: dict[str, Any] = {
+            "cmd": "triage_run",
+            "case_id": case_id,
+            "evidence_path": evidence_path,
+            "evidence_kind": evidence_kind,
+            "host_label": host_label,
+            "run_sweep": run_sweep,
+            "run_ask": run_ask,
+            "use_llm": use_llm,
+            "iocs": iocs,
+            "incident_start": incident_start,
+            "extra_args": extra_args,
+            "job_id": job_id,
+            "llm_url": llm_url,
+            "llm_model": llm_model,
+        }
+        return self._send(msg)
+
     def test_suricata_rule(
         self,
         pcap_path: str,

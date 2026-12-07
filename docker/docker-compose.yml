@@ -47,9 +47,11 @@ services:
       SPHINX_RUN_BOOTSTRAP: "1"
       PYTHONUNBUFFERED: "1"
       REPL_SOCKET: /tmp/repl/sphinx_repl.sock
+      EVIDENCE_ROOT: /evidence
     volumes:
       - ..:/app
       - repl_socket:/tmp/repl
+      - ${EVIDENCE_SRC:-../data/evidence}:/evidence:ro
     networks:
       - sphinx_internal
       - sphinx_external
@@ -72,9 +74,14 @@ services:
       REPL_SOCKET: /tmp/repl/sphinx_repl.sock
       # LM Studio on host machine
       LM_STUDIO_URL: http://host.docker.internal:1234/v1
+      # forensic-triage-harness (bind-mounted below) and the evidence root it may read
+      HARNESS_DIR: /opt/harness
+      EVIDENCE_ROOT: /evidence
     volumes:
       - ..:/app
       - repl_socket:/tmp/repl
+      - ${HARNESS_SRC:-../../forensic-triage-harness}:/opt/harness:ro
+      - ${EVIDENCE_SRC:-../data/evidence}:/evidence:ro
     networks:
       - sphinx_internal
     # No ports exposed — API communicates with REPL over shared socket

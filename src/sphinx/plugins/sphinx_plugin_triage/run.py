@@ -1,0 +1,311 @@
+"""Run the forensic-triage-harness from inside EvidenceLab and ingest the result.
+
+This executes in the REPL container (it has the forensic tools and a DB writer DSN), driven over the
+socket by `repl_client.triage_run`, exactly as `pcap_convert` is. It runs the harness against evidence
+the analyst points at (a server-side path), then `evidencelab-export`, then feeds the JSON through the
+triage plugin's own ingest handlers into `records` — tagged with the `background_jobs` id so the case UI
+counts and groups them. The harness stays its own repo (bind-mounted read-only at HARNESS_DIR); nothing
+here reimplements it.
+
+Pipeline per run:
+  1. a kind-specific harness command (scan / artifacts / wintriage / winevt / memory-import) -> case dir(s)
+  2. optional `sweep` and `ask` passes over each case dir (need a model)
+  3. `evidencelab-export` -> JSON bundle per case
+  4. ingest every bundle into the one EvidenceLab case_id this run belongs to
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+# evidence kind -> how to build the primary harness command.
+#   builder(label, evidence, cases_dir) -> (subcommand, args-before-common)
+# scan writes its one case straight to --out; the others write <cases_dir>/<name>.
+KINDS: dict[str, dict] = {
+    "linux_image": {
+        "label": "Linux disk image (mounted root)",
+        "build": lambda lbl, ev, cases: ("scan", ["--root", ev, "--host", lbl, "--out", str(cases / lbl)]),
+    },
+    "artifacts": {
+        "label": "Collected-files folder (EXE/DLL/scripts/EVTX/archives)",
+        "build": lambda lbl, ev, cases: ("artifacts", ["--input", ev, "--cases", str(cases), "--name", lbl]),
+    },
+    "windows_volume": {
+        "label": "Windows volume (mounted NTFS or extracted folder)",
+        "build": lambda lbl, ev, cases: ("wintriage", ["--root", ev, "--cases", str(cases), "--host", lbl]),
+    },
+    "winevt": {
+        "label": "Windows event logs (.evtx files/dir)",
+        "build": lambda lbl, ev, cases: ("winevt", ["--evtx", ev, "--cases", str(cases), "--host", lbl]),
+    },
+    "memory": {
+        "label": "Memory triage run (Volatility4AirGap output)",
+        "build": lambda lbl, ev, cases: ("memory-import", ["--run", ev, "--cases", str(cases), "--host", lbl]),
+    },
+}
+
+STAGES = ["collect", "sweep", "ask", "export", "ingest", "done"]
+
+_LABEL_RX = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _slug(text: str) -> str:
+    s = _LABEL_RX.sub("-", str(text).strip()).strip("-")
+    return s[:64] or "host"
+
+
+def _ingest_db_url() -> str:
+    return os.environ.get("INGEST_DATABASE_URL") or os.environ.get(
+        "DATABASE_URL", "postgresql://sphinx:changeme@db:5432/sphinx")
+
+
+def _progress_db_url() -> str:
+    return os.environ.get("DATABASE_URL", "postgresql://sphinx:changeme@db:5432/sphinx")
+
+
+def _harness_dir(explicit: str | None) -> Path:
+    d = Path(explicit or os.environ.get("HARNESS_DIR", "/opt/harness"))
+    if not (d / "triage.py").is_file():
+        raise FileNotFoundError(
+            f"harness not found at {d} (expected {d}/triage.py). Clone Sphinx-AxIS/forensic-triage-harness "
+            f"on the host and mount it read-only, or set HARNESS_DIR.")
+    return d
+
+
+def _resolve_evidence(evidence_path: str, evidence_root: str | None) -> Path:
+    """The evidence path, required to resolve inside an allowed root (no traversal out of it)."""
+    roots = [Path(r).resolve() for r in
+             [evidence_root, os.environ.get("EVIDENCE_ROOT", "/evidence"), "/app/data"] if r]
+    ev = Path(evidence_path)
+    if not ev.is_absolute():
+        ev = (roots[0] / evidence_path) if roots else ev
+    ev = ev.resolve()
+    if not ev.exists():
+        raise FileNotFoundError(f"evidence path does not exist in the container: {ev}")
+    if roots and not any(ev == r or r in ev.parents for r in roots):
+        raise PermissionError(
+            f"evidence path {ev} is outside the allowed roots {', '.join(str(r) for r in roots)}")
+    return ev
+
+
+def _llm_args(use_llm: bool, llm_url: str | None, llm_model: str | None, llm_api_key: str | None) -> list[str]:
+    if not use_llm:
+        return ["--no-llm"]
+    args = ["--llm-api", "openai"]
+    url = llm_url or os.environ.get("TRIAGE_LLM_URL") or os.environ.get("LM_STUDIO_URL")
+    model = llm_model or os.environ.get("TRIAGE_LLM_MODEL")
+    key = llm_api_key or os.environ.get("TRIAGE_LLM_API_KEY")
+    if url:
+        args += ["--llm-url", url]
+    if model:
+        args += ["--model", model]
+    if key:
+        args += ["--llm-api-key", key]
+    return args
+
+
+class _Progress:
+    """Writes stage/pct to the background_jobs row on its own connection (never poisoned by ingest)."""
+
+    def __init__(self, job_id: int | None):
+        self.job_id = job_id
+        self.summary: dict = {"tool": "forensic-triage-harness", "stages": {}}
+        self._conn = None
+        if job_id:
+            try:
+                import psycopg
+                self._conn = psycopg.connect(_progress_db_url())
+            except Exception as e:  # progress is best-effort
+                log.warning("triage_run: no progress connection: %s", e)
+
+    def set(self, stage: str, pct: int, **extra) -> None:
+        self.summary["stage"] = stage
+        self.summary["pct"] = pct
+        self.summary.update(extra)
+        self.summary.setdefault("stages", {})[stage] = self.summary["stages"].get(stage, "running")
+        self._write(None)
+
+    def mark(self, stage: str, state: str) -> None:
+        self.summary.setdefault("stages", {})[stage] = state
+        self._write(None)
+
+    def finish(self, final_status: str, **extra) -> None:
+        extra.pop("status", None)   # the DB status column is the positional arg, not a summary key
+        self.summary.update(extra)
+        self.summary["stage"] = "done" if final_status == "done" else self.summary.get("stage", "")
+        self.summary["pct"] = 100 if final_status == "done" else self.summary.get("pct", 0)
+        self._write(final_status)
+
+    def _write(self, status: str | None) -> None:
+        if not self._conn:
+            return
+        try:
+            from psycopg.types.json import Jsonb
+            with self._conn.cursor() as cur:
+                if status:
+                    cur.execute("UPDATE background_jobs SET status=%s, summary=%s, updated_at=now() WHERE id=%s",
+                                (status, Jsonb(self.summary), self.job_id))
+                else:
+                    cur.execute("UPDATE background_jobs SET summary=%s, updated_at=now() WHERE id=%s",
+                                (Jsonb(self.summary), self.job_id))
+            self._conn.commit()
+        except Exception as e:
+            log.warning("triage_run: progress write failed: %s", e)
+
+    def close(self) -> None:
+        if self._conn:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+def _run_harness(harness: Path, subcmd: str, args: list[str], timeout: int, log_lines: list[str]) -> None:
+    """Run one harness subcommand; raise RuntimeError with the tail of its output on failure."""
+    cmd = [sys.executable, str(harness / "triage.py"), subcmd, *args]
+    log_lines.append("$ triage.py " + subcmd + " " + " ".join(args))
+    log.info("triage_run: %s", " ".join(cmd))
+    proc = subprocess.run(cmd, cwd=str(harness), capture_output=True, text=True, timeout=timeout)
+    tail = (proc.stdout or "")[-4000:] + (proc.stderr or "")[-4000:]
+    if tail.strip():
+        log_lines.append(tail.strip()[-4000:])
+    if proc.returncode != 0:
+        raise RuntimeError(f"harness {subcmd} exited {proc.returncode}: {(proc.stderr or proc.stdout)[-800:]}")
+
+
+def _discover_cases(cases_dir: Path) -> list[Path]:
+    if not cases_dir.is_dir():
+        return []
+    return sorted(d for d in cases_dir.iterdir() if d.is_dir() and (d / "findings.jsonl").is_file())
+
+
+def run_triage(
+    *,
+    case_id: str,
+    evidence_path: str,
+    evidence_kind: str,
+    host_label: str | None = None,
+    run_sweep: bool = False,
+    run_ask: bool = False,
+    use_llm: bool = False,
+    iocs: list[str] | None = None,
+    incident_start: str | None = None,
+    extra_args: list[str] | None = None,
+    job_id: int | None = None,
+    work_dir: str | None = None,
+    harness_dir: str | None = None,
+    evidence_root: str | None = None,
+    llm_url: str | None = None,
+    llm_model: str | None = None,
+    llm_api_key: str | None = None,
+    collect_timeout: int = 7200,
+    stage_timeout: int = 3600,
+) -> dict:
+    """Run the harness against *evidence_path* and ingest the result into *case_id*. Returns a status dict."""
+    t0 = time.time()
+    prog = _Progress(job_id)
+    log_lines: list[str] = []
+    try:
+        if evidence_kind not in KINDS:
+            raise ValueError(f"unknown evidence kind {evidence_kind!r}; one of {sorted(KINDS)}")
+        harness = _harness_dir(harness_dir)
+        evidence = _resolve_evidence(evidence_path, evidence_root)
+        label = _slug(host_label or evidence.stem or evidence.name)
+        if (run_sweep or run_ask) and not use_llm:
+            log_lines.append("note: sweep/ask need a model; skipped because the run has no LLM")
+            run_sweep = run_ask = False
+
+        base = Path(work_dir or f"/app/data/triage_work/{_slug(case_id)}/{job_id or int(t0)}")
+        cases_dir = base / "cases"
+        export_dir = base / "export"
+        cases_dir.mkdir(parents=True, exist_ok=True)
+
+        llm = _llm_args(use_llm, llm_url, llm_model, llm_api_key)
+        common = list(llm)
+        for ioc in iocs or []:
+            common += ["--iocs", ioc]
+        if incident_start:
+            common += ["--incident-start", incident_start]
+        if extra_args:
+            common += list(extra_args)
+
+        # 1. primary collection/triage ------------------------------------------------
+        prog.set("collect", 10, kind=evidence_kind, label=label)
+        subcmd, pre = KINDS[evidence_kind]["build"](label, str(evidence), cases_dir)
+        _run_harness(harness, subcmd, pre + common, collect_timeout, log_lines)
+        cases = _discover_cases(cases_dir)
+        if not cases:
+            raise RuntimeError(f"harness {subcmd} produced no case (no findings.jsonl under {cases_dir})")
+        prog.mark("collect", "done")
+        prog.set("collect", 40, cases=[c.name for c in cases])
+
+        # 2. optional LLM passes over each case ---------------------------------------
+        if run_sweep:
+            prog.set("sweep", 50)
+            for cd in cases:
+                _run_harness(harness, "sweep",
+                             ["--case", str(cd), "--out", str(cd / "llm_sweep")] + llm,
+                             stage_timeout, log_lines)
+            prog.mark("sweep", "done")
+        if run_ask:
+            prog.set("ask", 60)
+            qset = "memory_linux" if evidence_kind == "memory" else "collected_files"
+            for cd in cases:
+                _run_harness(harness, "ask",
+                             ["--input", str(cd), "--out", str(cd / "ask"), "--questions", qset] + llm,
+                             stage_timeout, log_lines)
+            prog.mark("ask", "done")
+
+        # 3. export -------------------------------------------------------------------
+        prog.set("export", 70)
+        _run_harness(harness, "evidencelab-export",
+                     ["--case", str(cases_dir), "--out", str(export_dir)], stage_timeout, log_lines)
+
+        # 4. ingest every bundle into this EvidenceLab case ---------------------------
+        prog.set("ingest", 85)
+        from sphinx.plugins.sphinx_plugin_triage import ingest as ti
+        import psycopg
+        inserted = 0
+        per_case: dict[str, int] = {}
+        conn = psycopg.connect(_ingest_db_url(), row_factory=psycopg.rows.dict_row)
+        try:
+            with conn.cursor() as cur:
+                for cd in cases:
+                    bundle = export_dir / cd.name / "evidencelab_bundle.json"
+                    if not bundle.is_file():
+                        log_lines.append(f"note: no bundle for {cd.name}")
+                        continue
+                    records = json.loads(bundle.read_text(encoding="utf-8"))
+                    n = ti.ingest_case(case_id, records, cur=cur, job_id=job_id)
+                    per_case[cd.name] = n
+                    inserted += n
+            conn.commit()
+        finally:
+            conn.close()
+
+        elapsed = round(time.time() - t0, 1)
+        summary = {
+            "status": "ok", "cases": [c.name for c in cases], "per_case": per_case,
+            "total_inserted": inserted, "used_llm": use_llm, "ran_sweep": run_sweep, "ran_ask": run_ask,
+            "elapsed_s": elapsed, "work_dir": str(base), "log_tail": log_lines[-12:],
+        }
+        prog.finish("done", **summary)
+        log.info("triage_run: ingested %d records across %d case(s) in %ss", inserted, len(cases), elapsed)
+        return summary
+    except Exception as e:
+        elapsed = round(time.time() - t0, 1)
+        log.error("triage_run failed: %s", e, exc_info=True)
+        summary = {"status": "error", "error": str(e), "elapsed_s": elapsed, "log_tail": log_lines[-12:]}
+        prog.finish("failed", **summary)
+        return summary
+    finally:
+        prog.close()

@@ -2856,6 +2856,171 @@ async def job_status_json(request: Request, case_id: str, job_id: int):
     return HTMLResponse(_json.dumps(data), media_type="application/json")
 
 
+# ── Run Triage (drive the forensic-triage-harness from the UI) ──
+
+def _tri_redirect(case_id: str, *, message: str = "", error: str = "") -> str:
+    base = f"/ui/cases/{case_id}/triage"
+    if message:
+        return f"{base}?message={quote(message)}"
+    if error:
+        return f"{base}?error={quote(error)}"
+    return base
+
+
+def _job_finished(case_id: str, job_id: int | None) -> bool:
+    """True if the background_jobs row already shows a terminal state or has ingested records.
+
+    Used so a timed-out socket read does not mark a run failed while the REPL is still finishing it
+    (the runner writes the final status to the row itself)."""
+    if not job_id:
+        return False
+    try:
+        with get_cursor() as cur:
+            cur.execute("SELECT status, summary FROM background_jobs WHERE id = %s AND case_id = %s",
+                        (job_id, case_id))
+            row = cur.fetchone()
+    except Exception:
+        return False
+    if not row:
+        return False
+    if row["status"] in ("done", "ok", "failed"):
+        return True
+    summary = row["summary"] or {}
+    return bool(summary.get("total_inserted"))
+
+
+@router.get("/cases/{case_id}/triage", response_class=HTMLResponse)
+async def triage_run_page(request: Request, case_id: str, message: str = "", error: str = ""):
+    """Form to run the harness against server-side evidence and ingest it into this case."""
+    import os
+    user = _get_user(request)
+    if not user:
+        return RedirectResponse(url="/ui/login", status_code=303)
+
+    from sphinx.plugins.sphinx_plugin_triage.run import KINDS
+    kinds = [{"key": k, "label": v["label"]} for k, v in KINDS.items()]
+
+    evidence_root = os.environ.get("EVIDENCE_ROOT", "/evidence")
+    evidence_entries: list[dict] = []
+    try:
+        root = Path(evidence_root)
+        if root.is_dir():
+            for p in sorted(root.iterdir())[:200]:
+                evidence_entries.append({"path": str(p), "name": p.name, "is_dir": p.is_dir()})
+    except Exception as e:
+        log.debug("triage: could not list %s: %s", evidence_root, e)
+
+    triage_jobs = []
+    try:
+        with get_cursor() as cur:
+            _fix_stale_jobs(cur, case_id)
+            cur.execute(
+                """SELECT id, job_type, status, input_name,
+                          created_at::text AS created_at, updated_at::text AS updated_at, summary
+                   FROM background_jobs
+                   WHERE case_id = %s AND job_type = 'triage_run'
+                   ORDER BY created_at DESC LIMIT 10""",
+                (case_id,),
+            )
+            triage_jobs = cur.fetchall()
+    except Exception:
+        triage_jobs = []
+
+    return templates.TemplateResponse(request, "triage_run.html", _ctx(
+        request, user, "triage", case_id=case_id, kinds=kinds, evidence_root=evidence_root,
+        evidence_entries=evidence_entries, triage_jobs=triage_jobs, message=message, error=error,
+    ))
+
+
+@router.post("/cases/{case_id}/triage/run")
+async def triage_run_submit(
+    request: Request, case_id: str,
+    evidence_path: str = Form(...),
+    evidence_kind: str = Form(...),
+    host_label: str = Form(""),
+    use_llm: str = Form(""),
+    run_sweep: str = Form(""),
+    run_ask: str = Form(""),
+    iocs: str = Form(""),
+    incident_start: str = Form(""),
+):
+    """Create a triage_run job and drive the harness in the REPL container; results ingest into the case."""
+    import threading
+    user = _get_user(request)
+    if not user:
+        return RedirectResponse(url="/ui/login", status_code=303)
+
+    from sphinx.plugins.sphinx_plugin_triage.run import KINDS
+    ev = (evidence_path or "").strip()
+    if evidence_kind not in KINDS or not ev:
+        msg = "Choose an evidence kind and give a path."
+        if _is_xhr(request):
+            return JSONResponse({"accepted": False, "error": msg}, status_code=400)
+        return RedirectResponse(url=_tri_redirect(case_id, error=msg), status_code=303)
+
+    def _truthy(v: str) -> bool:
+        return str(v).strip().lower() in ("1", "true", "on", "yes")
+
+    use_llm_b, sweep_b, ask_b = _truthy(use_llm), _truthy(run_sweep), _truthy(run_ask)
+    ioc_list = [x for x in re.split(r"[,\s]+", (iocs or "").strip()) if x] or None
+    inc = (incident_start or "").strip() or None
+    label = (host_label or "").strip() or None
+
+    job_id = None
+    try:
+        with get_cursor() as cur:
+            from psycopg.types.json import Jsonb
+            cur.execute(
+                """INSERT INTO background_jobs (case_id, job_type, status, input_name, summary)
+                   VALUES (%s, 'triage_run', 'running', %s, %s)
+                   RETURNING id""",
+                (case_id, f"{evidence_kind}: {ev}",
+                 Jsonb({"stage": "queued", "pct": 0, "evidence_path": ev, "evidence_kind": evidence_kind})),
+            )
+            job_id = cur.fetchone()["id"]
+            cur.connection.commit()
+    except Exception as e:
+        log.warning("Could not create triage_run job record: %s", e)
+
+    _job_id = job_id
+
+    def _run():
+        import socket as _socket
+        from sphinx.core.repl_client import ReplClient
+        client = ReplClient()
+        if not client.connect():
+            _update_job(_job_id, "failed", {"error": "Cannot connect to REPL server", "stage": "error"})
+            return
+        try:
+            result = client.triage_run(
+                case_id, ev, evidence_kind,
+                host_label=label, run_sweep=sweep_b, run_ask=ask_b, use_llm=use_llm_b,
+                iocs=ioc_list, incident_start=inc, job_id=_job_id,
+            )
+            status = (result or {}).get("status", "done")
+            final = "done" if status in ("ok", "done") else "failed"
+            _update_job(_job_id, final, result or {"error": "no result from runner"})
+        except (TimeoutError, _socket.timeout):
+            # The run continues in the REPL; the runner finalizes the job row itself.
+            log.warning("triage_run job %s: socket read timed out; REPL continues, DB row will finalize", _job_id)
+        except Exception as e:
+            log.error("triage_run job %s failed: %s", _job_id, e)
+            if not _job_finished(case_id, _job_id):
+                _update_job(_job_id, "failed", {"error": str(e), "stage": "error"})
+        finally:
+            client.close()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+    if _is_xhr(request):
+        return JSONResponse({
+            "accepted": True, "job_id": _job_id,
+            "status_url": f"/ui/cases/{case_id}/jobs/{_job_id}/status", "job_type": "triage_run",
+        })
+    return RedirectResponse(
+        url=_tri_redirect(case_id, message="Triage run started in the background."), status_code=303)
+
+
 # ── Entities ────────────────────────────────────────
 
 @router.get("/cases/{case_id}/entities", response_class=HTMLResponse)

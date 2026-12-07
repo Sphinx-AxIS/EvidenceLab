@@ -154,34 +154,48 @@ def _db():
     return get_cursor, extract_and_store
 
 
-def _ingest(case_id: str, record_type: str, records: list[dict]) -> int:
+def _insert_records(cur, case_id: str, record_type: str, records: list[dict],
+                    job_id: int | None, extract_and_store) -> tuple[int, int]:
+    """Insert prepared records with the given cursor. The caller owns the transaction."""
+    inserted = skipped = 0
+    for raw in records:
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        rec, ts = prepare(record_type, raw)
+        cur.execute(
+            """INSERT INTO records (case_id, record_type, source_plugin, raw, ts, job_id)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               RETURNING id""",
+            (case_id, record_type, PLUGIN, json.dumps(rec, default=str), ts, job_id),
+        )
+        record_id = cur.fetchone()["id"]
+        extract_and_store(case_id, record_id, rec, cur=cur)
+        inserted += 1
+    return inserted, skipped
+
+
+def _ingest(case_id: str, record_type: str, records: list[dict],
+            cur=None, job_id: int | None = None) -> int:
+    """Insert records of one type. With *cur*, the caller's transaction is used and committed by the
+    caller (the path the in-cockpit `triage_run` takes, tagging every row with *job_id*); without it a
+    pooled cursor is opened and committed here (the evidence-upload route)."""
     if record_type not in RECORD_TYPES:
         raise ValueError(f"{record_type} is not a forensic-triage record type")
     get_cursor, extract_and_store = _db()
-    inserted = skipped = 0
-    with get_cursor() as cur:
-        for raw in records:
-            if not isinstance(raw, dict):
-                skipped += 1
-                continue
-            rec, ts = prepare(record_type, raw)
-            cur.execute(
-                """INSERT INTO records (case_id, record_type, source_plugin, raw, ts)
-                   VALUES (%s, %s, %s, %s, %s)
-                   RETURNING id""",
-                (case_id, record_type, PLUGIN, json.dumps(rec, default=str), ts),
-            )
-            record_id = cur.fetchone()["id"]
-            extract_and_store(case_id, record_id, rec, cur=cur)
-            inserted += 1
-        cur.connection.commit()
+    if cur is not None:
+        inserted, skipped = _insert_records(cur, case_id, record_type, records, job_id, extract_and_store)
+    else:
+        with get_cursor() as own:
+            inserted, skipped = _insert_records(own, case_id, record_type, records, job_id, extract_and_store)
+            own.connection.commit()
     if skipped:
         log.warning("%s: %d %s entries were not objects and were skipped", case_id, skipped, record_type)
     log.info("Ingested %d %s records for case %s", inserted, record_type, case_id)
     return inserted
 
 
-def ingest_case(case_id: str, records: list[dict]) -> int:
+def ingest_case(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
     """The bundle: every record of a case, routed by `_record_type` (or by its fields when that is missing)."""
     groups: dict[str, list[dict]] = {}
     unknown = 0
@@ -200,41 +214,41 @@ def ingest_case(case_id: str, records: list[dict]) -> int:
     total = 0
     for rtype in RECORD_TYPES:            # hosts first, then findings, so the dashboard sees the case shape early
         if rtype in groups:
-            total += _ingest(case_id, rtype, groups[rtype])
+            total += _ingest(case_id, rtype, groups[rtype], cur=cur, job_id=job_id)
     return total
 
 
-def ingest_host(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_host", records)
+def ingest_host(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_host", records, cur=cur, job_id=job_id)
 
 
-def ingest_finding(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_finding", records)
+def ingest_finding(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_finding", records, cur=cur, job_id=job_id)
 
 
-def ingest_timeline(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_timeline", records)
+def ingest_timeline(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_timeline", records, cur=cur, job_id=job_id)
 
 
-def ingest_indicator(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_indicator", records)
+def ingest_indicator(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_indicator", records, cur=cur, job_id=job_id)
 
 
-def ingest_command(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_command", records)
+def ingest_command(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_command", records, cur=cur, job_id=job_id)
 
 
-def ingest_memory_process(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_memory_process", records)
+def ingest_memory_process(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_memory_process", records, cur=cur, job_id=job_id)
 
 
-def ingest_memory_connection(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_memory_connection", records)
+def ingest_memory_connection(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_memory_connection", records, cur=cur, job_id=job_id)
 
 
-def ingest_ask_answer(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_ask_answer", records)
+def ingest_ask_answer(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_ask_answer", records, cur=cur, job_id=job_id)
 
 
-def ingest_sweep_observation(case_id: str, records: list[dict]) -> int:
-    return _ingest(case_id, "triage_sweep_observation", records)
+def ingest_sweep_observation(case_id: str, records: list[dict], cur=None, job_id: int | None = None) -> int:
+    return _ingest(case_id, "triage_sweep_observation", records, cur=cur, job_id=job_id)

@@ -360,6 +360,38 @@ When you upload a native EVTX file:
 
 This is the simplest way to ingest Windows event logs because it keeps the original event timing intact for Records, Analytics, and correlations. Supported EVTX channel routing currently includes **Security**, **PowerShell**, **Sysmon**, **Task Scheduler Operational**, **WMI Activity**, **Windows Defender**, **Windows Firewall**, **AppLocker**, **WinRM**, **RDP / Terminal Services**, **SMB**, **LAPS**, **Application**, and **System**.
 
+### Run Triage (run the harness from the UI)
+
+The **Run Triage** page (in the sidebar inside a case) runs the forensic-triage-harness against evidence
+on the server and ingests the result straight into the case — no `evidencelab-export` step and no upload.
+The harness runs inside the isolated REPL container; its findings, timeline, indicators, recovered
+commands, memory process/connection tables, and (optionally) its `sweep` observations and `ask` answers
+are written back as `triage_*` records tagged with the run's background job.
+
+**One-time host setup.** EvidenceLab drives the harness but keeps it as its own repository:
+
+1. Clone the harness on the EvidenceLab host:
+   `git clone https://github.com/Sphinx-AxIS/forensic-triage-harness.git`
+2. Put the evidence under a directory you will mount, e.g. `~/triage-evidence/` (one subfolder per host is fine).
+3. Point the compose stack at both — in `docker/.env` or your shell:
+   - `HARNESS_SRC=/absolute/path/to/forensic-triage-harness`
+   - `EVIDENCE_SRC=/absolute/path/to/triage-evidence`
+   They are mounted read-only at `/opt/harness` and `/evidence` inside the containers.
+4. Recreate the stack: `cd docker && docker compose up -d`.
+
+**Running a triage.** Open a case and choose **Run Triage**:
+
+1. Pick the **evidence kind** — Linux disk image (mounted root), collected-files folder, Windows volume
+   (mounted NTFS or extracted), Windows event logs (`.evtx`), or a memory-triage run (Volatility4AirGap output).
+2. Give the **evidence path** — under `/evidence` (the page lists what it finds there) or under `/app/data`.
+3. Optionally set a **host label**; tick **Use LLM** (required for Sweep/Ask); tick **Sweep** and/or **Ask**;
+   add **IOC files** and an **incident start**.
+4. Click **Run Triage**. Progress streams on the page and under **Recent Triage Runs**. When it finishes,
+   the `triage_*` records appear under Records, Findings, Entities, and the timeline.
+
+Collection runs where the evidence is, so a large image can take a long time. The run keeps going in the
+REPL container even if you close the page, and the background-job row records the final result either way.
+
 ### How to Ingest Evidence
 
 1. Select the **Ingest Mode** — "JSON", "Windows Event Log (EVTX)", or "PCAP".

@@ -355,6 +355,27 @@ class ReplHandler(socketserver.StreamRequestHandler):
                         )
                     except Exception as e:
                         resp = {"status": "error", "error": str(e)}
+                elif cmd == "triage_run":
+                    # Run the forensic-triage-harness against evidence and ingest the result
+                    try:
+                        from sphinx.plugins.sphinx_plugin_triage.run import run_triage
+                        resp = run_triage(
+                            case_id=msg["case_id"],
+                            evidence_path=msg["evidence_path"],
+                            evidence_kind=msg["evidence_kind"],
+                            host_label=msg.get("host_label"),
+                            run_sweep=msg.get("run_sweep", False),
+                            run_ask=msg.get("run_ask", False),
+                            use_llm=msg.get("use_llm", False),
+                            iocs=msg.get("iocs"),
+                            incident_start=msg.get("incident_start"),
+                            extra_args=msg.get("extra_args"),
+                            job_id=msg.get("job_id"),
+                            llm_url=msg.get("llm_url"),
+                            llm_model=msg.get("llm_model"),
+                        )
+                    except Exception as e:
+                        resp = {"status": "error", "error": str(e)}
                 elif cmd == "ping":
                     resp = {"status": "ok", "pong": True}
                 else:

@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% block title %}Run Triage{% endblock %}
+
+{% block help %}
+<h3>Run Triage</h3>
+<p>Run the forensic-triage-harness against evidence on the server and ingest the result straight into this
+case — no export or manual upload. The harness runs inside the isolated REPL container; its findings,
+timeline, indicators, recovered commands, memory tables, and (optionally) its <code>sweep</code>
+observations and <code>ask</code> answers are written back as <code>triage_*</code> records tagged with
+this job.</p>
+
+<h4>Evidence</h4>
+<p>Place the evidence on the host under the evidence root (shown on the page) and give its path here.
+Large images and memory dumps are read in place — nothing is uploaded through the browser. A mounted
+read-only root is expected for disk/volume kinds.</p>
+
+<h4>Stages</h4>
+<ul>
+  <li><strong>Collect / analyse / IOC</strong> always run (the kind-specific harness command).</li>
+  <li><strong>Sweep</strong> — the model reads every unexplained file and records what it does, quotes
+  verified against the bytes.</li>
+  <li><strong>Ask</strong> — the model answers the bundled investigation questions with cited, verified
+  evidence.</li>
+  <li>Sweep and Ask need a model; tick <strong>Use LLM</strong> to enable them.</li>
+</ul>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h2>Run Triage</h2>
+</div>
+
+{% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}
+{% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+
+<div class="card" style="max-width:640px;">
+  <form id="triageForm">
+    <div class="form-group">
+      <label for="evidence_kind">Evidence kind</label>
+      <select id="evidence_kind" name="evidence_kind" required>
+        <option value="">Select kind...</option>
+        {% for k in kinds %}
+        <option value="{{ k.key }}">{{ k.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="evidence_path">Evidence path</label>
+      <input type="text" id="evidence_path" name="evidence_path" list="evidence_list"
+        placeholder="{{ evidence_root }}/web01-root"
+        style="padding:0.4rem; background:var(--bg-primary); border:1px solid var(--border); border-radius:var(--radius); color:var(--text-primary); width:100%;">
+      <datalist id="evidence_list">
+        {% for e in evidence_entries %}
+        <option value="{{ e.path }}">{{ e.name }}{% if e.is_dir %}/{% endif %}</option>
+        {% endfor %}
+      </datalist>
+      <div class="text-muted mt-1" style="font-size:0.75rem;">
+        A path on the server under <code>{{ evidence_root }}</code> (or <code>/app/data</code>). Read in place; never modified.
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="host_label">Host label <span class="text-muted">(optional)</span></label>
+      <input type="text" id="host_label" name="host_label" placeholder="defaults to the folder name"
+        style="padding:0.4rem; background:var(--bg-primary); border:1px solid var(--border); border-radius:var(--radius); color:var(--text-primary); width:100%;">
+    </div>
+
+    <div class="form-group">
+      <label style="display:flex;align-items:center;gap:0.5rem;font-weight:normal;">
+        <input type="checkbox" id="use_llm" name="use_llm" value="on" style="width:auto;"> Use LLM (narrative, and enables Sweep / Ask)
+      </label>
+      <label style="display:flex;align-items:center;gap:0.5rem;font-weight:normal;">
+        <input type="checkbox" id="run_sweep" name="run_sweep" value="on" style="width:auto;"> Sweep — read every unexplained file
+      </label>
+      <label style="display:flex;align-items:center;gap:0.5rem;font-weight:normal;">
+        <input type="checkbox" id="run_ask" name="run_ask" value="on" style="width:auto;"> Ask — answer the bundled questions
+      </label>
+      <div class="text-muted mt-1" style="font-size:0.75rem;">Sweep and Ask are skipped unless Use LLM is on.</div>
+    </div>
+
+    <div class="form-group">
+      <label for="iocs">IOC files <span class="text-muted">(optional)</span></label>
+      <input type="text" id="iocs" name="iocs" placeholder="/evidence/iocs/campaign.json (space/comma separated)"
+        style="padding:0.4rem; background:var(--bg-primary); border:1px solid var(--border); border-radius:var(--radius); color:var(--text-primary); width:100%;">
+    </div>
+
+    <div class="form-group">
+      <label for="incident_start">Incident start <span class="text-muted">(optional)</span></label>
+      <input type="datetime-local" id="incident_start" name="incident_start">
+      <div class="text-muted mt-1" style="font-size:0.75rem;">Anything changed after this is treated as recent.</div>
+    </div>
+
+    <button type="submit" class="btn btn-primary" id="triageSubmit">Run Triage</button>
+  </form>
+
+  <div id="triageStatusPanel" class="mt-2" style="display:none;">
+    <div id="triageStatusLabel" class="text-muted" style="font-size:0.85rem;margin-bottom:0.35rem;">Starting...</div>
+    <div style="background:var(--border);border-radius:4px;height:16px;overflow:hidden;">
+      <div id="triageStatusBar" style="background:var(--blue);height:100%;width:0%;transition:width 0.3s;"></div>
+    </div>
+  </div>
+</div>
+
+{% if triage_jobs %}
+<div class="table-wrap mt-2" style="max-width:820px;">
+  <div class="table-title">Recent Triage Runs</div>
+  <table>
+    <thead><tr><th>Input</th><th>Status</th><th>Started</th><th>Details</th></tr></thead>
+    <tbody>
+      {% for j in triage_jobs %}
+      <tr id="job-row-{{ j.id }}">
+        <td class="text-mono" style="font-size:0.75rem;">{{ j.input_name }}</td>
+        <td id="job-status-{{ j.id }}">
+          {% if j.status == 'running' %}<span class="badge" style="background:var(--blue);">running</span>
+          {% elif j.status in ('done','ok') %}<span class="badge badge-success">done</span>
+          {% elif j.status == 'failed' %}<span class="badge badge-danger">failed</span>
+          {% else %}<span class="badge">{{ j.status }}</span>{% endif %}
+        </td>
+        <td class="text-mono" style="font-size:0.75rem;">{{ j.created_at[:19] }}</td>
+        <td id="job-details-{{ j.id }}" style="font-size:0.75rem;">
+          {% if j.status == 'running' %}
+            <span id="job-stage-{{ j.id }}">{{ j.summary.stage|default('starting') }} ({{ j.summary.pct|default(0) }}%)</span>
+          {% else %}
+            {% if j.summary and j.summary.total_inserted is defined %}{{ j.summary.total_inserted }} records{% endif %}
+            {% if j.summary and j.summary.error is defined %}<span style="color:var(--red);">{{ j.summary.error[:100] }}</span>{% endif %}
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if evidence_entries %}
+<div class="table-wrap mt-2" style="max-width:820px;">
+  <div class="table-title">Available under {{ evidence_root }}</div>
+  <table>
+    <thead><tr><th>Name</th><th>Path</th></tr></thead>
+    <tbody>
+      {% for e in evidence_entries %}
+      <tr><td>{{ e.name }}{% if e.is_dir %}/{% endif %}</td><td class="text-mono" style="font-size:0.75rem;">{{ e.path }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="text-muted mt-2" style="font-size:0.8rem;max-width:820px;">
+  Nothing listed under <code>{{ evidence_root }}</code>. Mount an evidence directory there (compose
+  <code>EVIDENCE_SRC</code>) and place the evidence inside, or give a path under <code>/app/data</code>.
+</div>
+{% endif %}
+
+<script>
+(function() {
+  var caseId = '{{ case_id }}';
+  var form = document.getElementById('triageForm');
+  var submitBtn = document.getElementById('triageSubmit');
+  var panel = document.getElementById('triageStatusPanel');
+  var bar = document.getElementById('triageStatusBar');
+  var label = document.getElementById('triageStatusLabel');
+
+  function poll(statusUrl) {
+    var timer = setInterval(function() {
+      fetch(statusUrl).then(function(r){ return r.json(); }).then(function(d) {
+        var pct = Number(d.pct || 0);
+        var text = (d.stage || 'running');
+        if (d.total_inserted) text += ' — ' + d.total_inserted + ' records';
+        if (d.elapsed_s) text += ', ' + d.elapsed_s + 's';
+        bar.style.width = Math.max(3, pct) + '%';
+        label.textContent = text;
+        if (['ok','done','failed','error'].indexOf(d.status) !== -1) {
+          clearInterval(timer);
+          bar.style.width = '100%';
+          if (d.status === 'ok' || d.status === 'done') {
+            bar.style.background = 'var(--green, #22c55e)';
+            label.textContent = (d.message || ('Done — ' + (d.total_inserted||0) + ' records')) + '. Reloading...';
+            setTimeout(function(){ window.location = '/ui/cases/' + caseId + '/triage?message=' + encodeURIComponent(d.message || 'Triage run complete'); }, 600);
+          } else {
+            bar.style.background = 'var(--red, #ef4444)';
+            label.textContent = d.error || 'Triage run failed.';
+            submitBtn.disabled = false;
+          }
+        }
+      }).catch(function(){ clearInterval(timer); label.textContent = 'Lost contact with job progress.'; submitBtn.disabled = false; });
+    }, 2000);
+  }
+
+  form.addEventListener('submit', function(e) {
+    e.preventDefault();
+    if (!document.getElementById('evidence_kind').value || !document.getElementById('evidence_path').value.trim()) {
+      label.textContent = 'Choose an evidence kind and a path.'; panel.style.display = ''; return;
+    }
+    submitBtn.disabled = true;
+    panel.style.display = '';
+    bar.style.width = '3%'; bar.style.background = 'var(--blue)';
+    label.textContent = 'Starting the harness...';
+    var body = new URLSearchParams(new FormData(form));
+    fetch('/ui/cases/' + caseId + '/triage/run', {
+      method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}, body: body
+    }).then(function(r){ return r.json(); }).then(function(p) {
+      if (p.accepted && p.job_id && p.status_url) { poll(p.status_url); }
+      else { label.textContent = p.error || 'Could not start the run.'; submitBtn.disabled = false; }
+    }).catch(function(){ label.textContent = 'Could not start the run.'; submitBtn.disabled = false; });
+  });
+
+  {% for j in triage_jobs %}{% if j.status == 'running' %}
+  (function(jobId) {
+    var timer = setInterval(function() {
+      fetch('/ui/cases/' + caseId + '/jobs/' + jobId + '/status').then(function(r){ return r.json(); }).then(function(d) {
+        var stage = document.getElementById('job-stage-' + jobId);
+        var statusEl = document.getElementById('job-status-' + jobId);
+        var detailsEl = document.getElementById('job-details-' + jobId);
+        if (stage) stage.textContent = (d.stage || 'running') + ' (' + (d.pct||0) + '%)';
+        if (['ok','done','failed','error'].indexOf(d.status) !== -1) {
+          clearInterval(timer);
+          if (statusEl) statusEl.innerHTML = (d.status === 'ok' || d.status === 'done')
+            ? '<span class="badge badge-success">done</span>'
+            : '<span class="badge badge-danger">' + d.status + '</span>';
+          if (detailsEl) detailsEl.innerHTML = (d.status === 'ok' || d.status === 'done')
+            ? (d.total_inserted || 0) + ' records in ' + (d.elapsed_s||0) + 's'
+            : '<span style="color:var(--red);">' + (d.error || 'failed') + '</span>';
+        }
+      }).catch(function(){ clearInterval(timer); });
+    }, 2500);
+  })({{ j.id }});
+  {% endif %}{% endfor %}
+})();
+</script>
+{% endblock %}

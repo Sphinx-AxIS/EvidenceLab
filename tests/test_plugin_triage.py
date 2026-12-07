@@ -168,6 +168,17 @@ def test_single_type_handlers(fake_db):
     assert [p[1] for p in cur.inserts] == ["triage_finding", "triage_memory_connection"]
 
 
+def test_ingest_tags_job_id_and_leaves_commit_to_the_caller(fake_db):
+    cur, _ = fake_db
+    n = ingest.ingest_finding("case-x", [{"id": "F9", "severity": "high", "title": "t"}],
+                              cur=cur, job_id=42)
+    assert n == 1
+    assert cur.inserts[0][0] == "case-x"
+    assert cur.inserts[0][1] == "triage_finding"
+    assert cur.inserts[0][5] == 42          # job_id is the 6th INSERT parameter
+    assert cur.commits == 0                 # with an injected cursor the caller owns the transaction
+
+
 def test_foreign_record_types_are_refused_before_any_database_work():
     with pytest.raises(ValueError):
         ingest._ingest("c", "vol_pslist", [])

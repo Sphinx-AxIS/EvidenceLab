@@ -1,0 +1,185 @@
+"""run_triage: builds the right harness commands, discovers cases, exports and ingests into one case.
+
+subprocess and psycopg are faked, so this exercises the orchestration (command shape, case discovery,
+export, ingest wiring, path safety) without a harness, tools or a database."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from sphinx.plugins.sphinx_plugin_triage import ingest as ING  # noqa: E402
+from sphinx.plugins.sphinx_plugin_triage import run as R        # noqa: E402
+
+
+class _FakeCur:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, *a, **k):
+        pass
+
+    def fetchone(self):
+        return {"id": 1}
+
+
+class _FakeConn:
+    def cursor(self):
+        return _FakeCur()
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _fake_psycopg():
+    mod = types.ModuleType("psycopg")
+    mod.connect = lambda *a, **k: _FakeConn()
+    rows = types.ModuleType("psycopg.rows")
+    rows.dict_row = object()
+    mod.rows = rows
+    return mod
+
+
+@pytest.fixture
+def harness(tmp_path):
+    hd = tmp_path / "harness"
+    hd.mkdir()
+    (hd / "triage.py").write_text("# stub\n")
+    return hd
+
+
+@pytest.fixture
+def evidence(tmp_path):
+    root = tmp_path / "evidence"
+    (root / "web01-root").mkdir(parents=True)
+    return root
+
+
+def _install_fake_run(monkeypatch, calls):
+    """Fake subprocess.run: record the argv and fabricate the files each stage would produce."""
+    def fake_run(cmd, cwd=None, capture_output=True, text=True, timeout=None):
+        calls.append(cmd)
+        sub = cmd[2]
+        args = cmd[3:]
+
+        def val(flag):
+            return args[args.index(flag) + 1] if flag in args else None
+
+        if sub in ("scan", "wintriage", "artifacts", "winevt", "memory-import"):
+            # single-case kinds: scan writes to --out; the others to <cases>/<label>
+            out = Path(val("--out")) if "--out" in args else Path(val("--cases")) / (val("--name") or val("--host"))
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "findings.jsonl").write_text("{}\n")
+        elif sub == "evidencelab-export":
+            cases_dir = Path(val("--case"))
+            export = Path(val("--out"))
+            for cd in cases_dir.iterdir():
+                if (cd / "findings.jsonl").is_file():
+                    d = export / cd.name
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / "evidencelab_bundle.json").write_text(json.dumps(
+                        [{"_record_type": "triage_finding", "id": "F1", "severity": "high", "title": "t"}]))
+        # sweep / ask: nothing to fabricate
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(R.subprocess, "run", fake_run)
+
+
+def test_scan_pipeline_builds_commands_and_ingests(monkeypatch, harness, evidence, tmp_path):
+    calls: list = []
+    _install_fake_run(monkeypatch, calls)
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+
+    seen = {}
+
+    def fake_ingest_case(case_id, records, cur=None, job_id=None):
+        seen.update(case_id=case_id, n=len(records), job_id=job_id)
+        return len(records)
+
+    monkeypatch.setattr(ING, "ingest_case", fake_ingest_case)
+
+    res = R.run_triage(
+        case_id="C1", evidence_path="web01-root", evidence_kind="linux_image",
+        host_label="web01", use_llm=False, job_id=None,
+        work_dir=str(tmp_path / "work"), harness_dir=str(harness), evidence_root=str(evidence),
+    )
+
+    assert res["status"] == "ok"
+    assert res["total_inserted"] == 1
+    assert res["cases"] == ["web01"]
+    assert seen["case_id"] == "C1"
+
+    scan = next(c for c in calls if c[2] == "scan")
+    assert "--root" in scan and "--host" in scan and "--out" in scan
+    assert "--no-llm" in scan                       # LLM off -> deterministic
+    assert any(c[2] == "evidencelab-export" for c in calls)
+    assert not any(c[2] in ("sweep", "ask") for c in calls)
+
+
+def test_llm_and_sweep_ask_stages_run_when_enabled(monkeypatch, harness, evidence, tmp_path):
+    calls: list = []
+    _install_fake_run(monkeypatch, calls)
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+    monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
+
+    res = R.run_triage(
+        case_id="C1", evidence_path="web01-root", evidence_kind="linux_image",
+        host_label="web01", use_llm=True, run_sweep=True, run_ask=True,
+        llm_url="http://model:1234/v1", llm_model="m", job_id=None,
+        work_dir=str(tmp_path / "work"), harness_dir=str(harness), evidence_root=str(evidence),
+    )
+    assert res["status"] == "ok"
+    scan = next(c for c in calls if c[2] == "scan")
+    assert "--llm-api" in scan and "--no-llm" not in scan
+    assert any(c[2] == "sweep" for c in calls)
+    assert any(c[2] == "ask" for c in calls)
+
+
+def test_sweep_ask_skipped_without_llm(monkeypatch, harness, evidence, tmp_path):
+    calls: list = []
+    _install_fake_run(monkeypatch, calls)
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+    monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
+
+    res = R.run_triage(
+        case_id="C1", evidence_path="web01-root", evidence_kind="linux_image",
+        host_label="web01", use_llm=False, run_sweep=True, run_ask=True, job_id=None,
+        work_dir=str(tmp_path / "work"), harness_dir=str(harness), evidence_root=str(evidence),
+    )
+    assert res["status"] == "ok"
+    assert not any(c[2] in ("sweep", "ask") for c in calls)
+
+
+def test_unknown_kind_is_an_error(harness, evidence):
+    res = R.run_triage(case_id="C1", evidence_path="web01-root", evidence_kind="nope",
+                       harness_dir=str(harness), evidence_root=str(evidence), job_id=None)
+    assert res["status"] == "error"
+
+
+def test_missing_harness_is_an_error(tmp_path, evidence):
+    res = R.run_triage(case_id="C1", evidence_path="web01-root", evidence_kind="linux_image",
+                       harness_dir=str(tmp_path / "no-harness"), evidence_root=str(evidence), job_id=None)
+    assert res["status"] == "error"
+    assert "harness" in res["error"].lower()
+
+
+def test_evidence_outside_root_is_refused(harness, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    res = R.run_triage(case_id="C1", evidence_path=str(outside), evidence_kind="linux_image",
+                       harness_dir=str(harness), evidence_root=str(tmp_path / "evroot"), job_id=None)
+    assert res["status"] == "error"
