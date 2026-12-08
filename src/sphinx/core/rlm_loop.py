@@ -9,6 +9,7 @@ from typing import Any
 
 from sphinx.core.config import Settings
 from sphinx.core.db import get_cursor
+from sphinx.core.evidence_tools import classify_citations
 from sphinx.core.planner import (
     build_first_step_message,
     build_step_message,
@@ -80,13 +81,19 @@ def _store_finding(
     task_id: int,
     summary: str,
     citations: list[int],
+    file_citations: list[str] | None = None,
 ) -> None:
-    """Store a finding from a completed investigation."""
+    """Store a finding from a completed investigation.
+
+    ``citations`` are integer database record ids; ``file_citations`` are raw
+    evidence-file references (``path`` or ``path:line``) for findings drawn from
+    files the task read directly.
+    """
     with get_cursor() as cur:
         cur.execute(
-            """INSERT INTO findings (case_id, task_id, title, body, evidence_ids)
-               VALUES (%s, %s, %s, %s, %s)""",
-            (case_id, task_id, summary[:200], summary, citations),
+            """INSERT INTO findings (case_id, task_id, title, body, evidence_ids, file_citations)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (case_id, task_id, summary[:200], summary, citations, file_citations or []),
         )
         cur.connection.commit()
 
@@ -221,25 +228,34 @@ def run_task(
             # Don't break — fall through to build next step message
 
         elif isinstance(result_val, dict) and result_val.get("status") == "done":
-            # Validate citations are real integers, not placeholders
-            citations = result_val.get("citations", [])
-            if citations and all(isinstance(c, int) for c in citations):
-                # Cap citations at 100 most relevant
-                if len(citations) > 100:
-                    log.warning("Task %d: capping citations from %d to 100", task_id, len(citations))
-                    result_val["citations"] = citations[:100]
+            # Citations may be integer database record ids and/or evidence-file
+            # references ("path" / "path:line") that resolve to a real file.
+            # Placeholders and unresolvable paths are dropped; accept the result
+            # as long as at least one real citation of either kind survives.
+            record_ids, file_refs, _dropped = classify_citations(result_val.get("citations", []))
+            if record_ids or file_refs:
+                if len(record_ids) > 100:
+                    log.warning("Task %d: capping record citations from %d to 100", task_id, len(record_ids))
+                    record_ids = record_ids[:100]
+                if len(file_refs) > 100:
+                    log.warning("Task %d: capping file citations from %d to 100", task_id, len(file_refs))
+                    file_refs = file_refs[:100]
+                result_val["citations"] = record_ids
+                result_val["file_citations"] = file_refs
                 final_result = result_val
-                log.info("Task %d completed at step %d", task_id, step)
+                log.info("Task %d completed at step %d (%d record / %d file citations)",
+                         task_id, step, len(record_ids), len(file_refs))
                 break
             else:
-                log.warning("Task %d step %d: rejected — citations missing or contain placeholders", task_id, step)
+                log.warning("Task %d step %d: rejected — no resolvable citations", task_id, step)
                 # Tell the LLM to fix it
                 messages.append({"role": "assistant", "content": f"```python\n{step_result.get('stdout', '')}\n```"})
                 messages.append({"role": "user", "content": (
-                    "Your result was rejected because `citations` must be a list of "
-                    "actual integer record IDs from the database (e.g. [495, 496, 519]). "
-                    "Do NOT use placeholders like `record_id_1`. Query the database for "
-                    "the specific record IDs that support your findings and try again."
+                    "Your result was rejected because `citations` had nothing that resolves. "
+                    "Cite your evidence as either integer database record IDs (e.g. [495, 496]) "
+                    "or evidence files you actually read, as 'path' or 'path:line' under the "
+                    "evidence root (e.g. ['linux.pslist.PsList.csv:212']). Do NOT use "
+                    "placeholders like `record_id_1`, and only cite paths that exist. Try again."
                 )})
                 continue
 
@@ -276,19 +292,21 @@ def run_task(
         _update_task_status(task_id, "done")
         summary = final_result.get("summary", "Investigation complete.")
         citations = final_result.get("citations", [])
-        _store_finding(case_id, task_id, summary, citations)
+        file_citations = final_result.get("file_citations", [])
+        _store_finding(case_id, task_id, summary, citations, file_citations)
         return {
             "status": "done",
             "steps": step,
             "summary": summary,
             "citations": citations,
+            "file_citations": file_citations,
         }
     else:
         # Synthesize answer from accumulated findings
         log.info("Task %d exhausted %d steps — synthesizing answer", task_id, max_steps)
         synthesis = _synthesize_answer(settings, messages)
         _update_task_status(task_id, "done")
-        _store_finding(case_id, task_id, synthesis, [])
+        _store_finding(case_id, task_id, synthesis, [], [])
         return {
             "status": "synthesized",
             "steps": max_steps,

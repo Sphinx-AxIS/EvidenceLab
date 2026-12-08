@@ -2084,7 +2084,7 @@ async def findings_list(request: Request, case_id: str):
     with get_cursor() as cur:
         cur.execute(
             """SELECT f.id, f.title, f.body AS summary, f.severity,
-                      f.evidence_ids, f.mitre_ids,
+                      f.evidence_ids, f.file_citations, f.mitre_ids,
                       f.created_at::text AS created_at,
                       t.assigned_to AS owner_id
                FROM findings f

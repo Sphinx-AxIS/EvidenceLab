@@ -14,7 +14,11 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from sphinx.core.evidence_tools import EvidenceAccessError, build_evidence_tools  # noqa: E402
+from sphinx.core.evidence_tools import (  # noqa: E402
+    EvidenceAccessError,
+    build_evidence_tools,
+    classify_citations,
+)
 
 
 @pytest.fixture()
@@ -108,6 +112,29 @@ def test_symlink_escape_blocked(tmp_path):
     t = build_evidence_tools([str(root)])
     with pytest.raises(EvidenceAccessError):
         t["read_file"]("escape.txt")
+
+
+def test_classify_citations_splits_and_drops(tree):
+    root, _ = tree
+    ids, files, dropped = classify_citations(
+        [495, 496, "496", "a.log:2", "sub/b.json", "record_id_1", "../secret.txt",
+         "missing.csv:9", True, 495],
+        roots=[str(root)],
+    )
+    assert ids == [495, 496]                       # ints + digit strings, de-duped
+    assert [f.replace("\\", "/") for f in files] == ["a.log:2", "sub/b.json"]  # real files, de-duped
+    assert "record_id_1" in dropped                # placeholder
+    assert "../secret.txt" in dropped              # escapes the root
+    assert "missing.csv:9" in dropped              # does not exist
+    assert True in dropped                         # bool is never a citation
+
+
+def test_classify_citations_no_roots_keeps_only_record_ids(tmp_path):
+    ids, files, dropped = classify_citations([1, "2", "some/path.csv:3"],
+                                             roots=[str(tmp_path / "nope")])
+    assert ids == [1, 2]
+    assert files == []
+    assert "some/path.csv:3" in dropped
 
 
 def test_no_evidence_mounted(tmp_path):

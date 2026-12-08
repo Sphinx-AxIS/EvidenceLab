@@ -99,6 +99,9 @@
   {% if f.evidence_ids %}
   <div class="text-muted mt-1" style="font-size:0.75rem;">Evidence: {{ f.evidence_ids|join(', ') }}</div>
   {% endif %}
+  {% if f.file_citations %}
+  <div class="text-muted mt-1" style="font-size:0.75rem;">Evidence files: {{ f.file_citations|join(', ') }}</div>
+  {% endif %}
   {% if f.mitre_ids %}
   <div class="mt-1">{% for m in f.mitre_ids %}<span class="badge badge-purple">{{ m }}</span> {% endfor %}</div>
   {% endif %}

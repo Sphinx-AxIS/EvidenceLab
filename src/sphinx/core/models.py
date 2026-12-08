@@ -117,6 +117,7 @@ class FindingOut(BaseModel):
     body: str
     severity: str
     evidence_ids: list[int]
+    file_citations: list[str] = []
     mitre_ids: list[str]
     created_at: datetime
 

@@ -79,7 +79,9 @@ def build_system_prompt(
         "and shows you real results.\n"
         "- Set `result` at the end of every step.\n"
         "- When done, set `result = {'status': 'done', 'summary': '...', "
-        "'citations': [record_ids]}`\n"
+        "'citations': [...]}` — each citation is either an integer database record id "
+        "or an evidence file you read, as 'path' or 'path:line' under the evidence root "
+        "(e.g. 495 or 'linux.pslist.PsList.csv:212'). Only cite paths that exist.\n"
     )
 
     sections.append("## Available Tools\n")
@@ -224,7 +226,8 @@ def build_step_message(step_num: int, stdout: str, error: str | None, result_val
         "\nAnalyze the output above. Write your next code block to continue "
         "the investigation. Set `result` at the end.\n\n"
         "If you have enough evidence to answer the task, set:\n"
-        "`result = {'status': 'done', 'summary': '...', 'citations': [...]}`"
+        "`result = {'status': 'done', 'summary': '...', 'citations': [...]}`\n"
+        "where each citation is an integer record id or a 'path'/'path:line' evidence file you read."
     )
 
     return "".join(parts)

@@ -96,6 +96,7 @@ def generate_report(settings: Settings, case_id: str) -> dict[str, Any]:
                 "body": f["body"],
                 "severity": f["severity"],
                 "evidence_ids": f["evidence_ids"],
+                "file_citations": f.get("file_citations", []),
                 "mitre_ids": f["mitre_ids"],
             }
             for f in findings

@@ -69,6 +69,11 @@
           Evidence IDs: {{ f.evidence_ids|join(', ') }}
         </div>
         {% endif %}
+        {% if f.file_citations %}
+        <div class="mt-1 text-muted" style="font-size:0.75rem;">
+          Evidence files: {{ f.file_citations|join(', ') }}
+        </div>
+        {% endif %}
         {% if f.mitre_ids %}
         <div class="mt-1" style="font-size:0.75rem;">
           {% for m in f.mitre_ids %}<span class="badge badge-purple">{{ m }}</span> {% endfor %}

@@ -296,6 +296,55 @@ def build_evidence_tools(roots: list[str] | None = None) -> dict:
     }
 
 
+def classify_citations(citations, roots: list[str] | None = None):
+    """Split a model's citations into (record_ids, file_refs, dropped).
+
+    A task may cite integer database record ids, or raw evidence files it read
+    through the evidence-file tools. This sorts a mixed ``citations`` list:
+
+    * ``record_ids`` -- ints (or all-digit strings): database records.
+    * ``file_refs``  -- ``"path"`` or ``"path:line"`` strings that resolve to a
+      real file under an evidence root, normalised to the root-relative path.
+    * ``dropped``    -- everything else: placeholders like ``record_id_1`` and
+      paths that do not resolve to a file (so they can never be stored).
+
+    Order is preserved and duplicates removed. Used by the task loop to accept a
+    finished finding and to store its citations in the right column.
+    """
+    resolved = _resolve_roots(roots if roots is not None else _default_roots())
+    record_ids: list[int] = []
+    file_refs: list[str] = []
+    dropped: list = []
+    for c in citations or []:
+        if isinstance(c, bool):          # bool is an int subclass — never a citation
+            dropped.append(c)
+            continue
+        if isinstance(c, int):
+            record_ids.append(c)
+            continue
+        if not isinstance(c, str):
+            dropped.append(c)
+            continue
+        s = c.strip()
+        m = _re.match(r"^(.*?):(\d+(?:-\d+)?)$", s)
+        path_part, line_suffix = (m.group(1), m.group(2)) if m else (s, "")
+        if path_part.isdigit() and not line_suffix:   # "495" -> record id
+            record_ids.append(int(path_part))
+            continue
+        if resolved:
+            try:
+                real = _safe(resolved, path_part)
+            except EvidenceAccessError:
+                dropped.append(c)
+                continue
+            if real.is_file():
+                rel = _rel(resolved, real)
+                file_refs.append(f"{rel}:{line_suffix}" if line_suffix else rel)
+                continue
+        dropped.append(c)
+    return list(dict.fromkeys(record_ids)), list(dict.fromkeys(file_refs)), dropped
+
+
 # --- small helpers ----------------------------------------------------------
 def _entry(roots: list[Path], p: Path) -> dict:
     try:
