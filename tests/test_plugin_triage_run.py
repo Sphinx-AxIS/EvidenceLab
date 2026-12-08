@@ -69,9 +69,26 @@ def evidence(tmp_path):
     return root
 
 
+class _FakeProc:
+    """A minimal subprocess.Popen stand-in: one line of output, then EOF, exit 0."""
+
+    def __init__(self, line: str):
+        self.stdout = iter([line + "\n"])
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
 def _install_fake_run(monkeypatch, calls):
-    """Fake subprocess.run: record the argv and fabricate the files each stage would produce."""
-    def fake_run(cmd, cwd=None, capture_output=True, text=True, timeout=None):
+    """Fake subprocess.Popen: record the argv and fabricate the files each stage would produce."""
+    def fake_popen(cmd, cwd=None, stdout=None, stderr=None, text=True, bufsize=1):
         calls.append(cmd)
         sub = cmd[2]
         args = cmd[3:]
@@ -94,9 +111,9 @@ def _install_fake_run(monkeypatch, calls):
                     (d / "evidencelab_bundle.json").write_text(json.dumps(
                         [{"_record_type": "triage_finding", "id": "F1", "severity": "high", "title": "t"}]))
         # sweep / ask: nothing to fabricate
-        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return _FakeProc(f"{sub}: ok")
 
-    monkeypatch.setattr(R.subprocess, "run", fake_run)
+    monkeypatch.setattr(R.subprocess, "Popen", fake_popen)
 
 
 def test_scan_pipeline_builds_commands_and_ingests(monkeypatch, harness, evidence, tmp_path):

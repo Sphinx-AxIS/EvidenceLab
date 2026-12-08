@@ -16,16 +16,25 @@ Pipeline per run:
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 log = logging.getLogger(__name__)
+
+# How much of a subcommand's output to keep in the job log (bounded rolling tail),
+# and the minimum gap between live progress pushes to the background_jobs row.
+_HARNESS_TAIL_LINES = 80
+_PROGRESS_THROTTLE_S = 10.0
 
 # evidence kind -> how to build the primary harness command.
 #   builder(label, evidence, cases_dir) -> (subcommand, args-before-common)
@@ -177,17 +186,107 @@ class _Progress:
                 pass
 
 
-def _run_harness(harness: Path, subcmd: str, args: list[str], timeout: int, log_lines: list[str]) -> None:
-    """Run one harness subcommand; raise RuntimeError with the tail of its output on failure."""
+def _run_harness(
+    harness: Path,
+    subcmd: str,
+    args: list[str],
+    timeout: int,
+    log_lines: list[str],
+    inactivity_timeout: int | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> None:
+    """Run one harness subcommand, streaming its merged output.
+
+    ``timeout`` is an absolute wall-clock cap — a backstop, not the primary
+    control. When ``inactivity_timeout`` is set, the process is also killed if
+    it emits no output for that many seconds: a stall watchdog that resets on
+    every line, so a slow-but-advancing run survives while a wedged model dies
+    quickly. The harness logs one line per file to stderr as it finishes
+    (StreamHandler flushes per record), which is the activity signal the
+    watchdog rides on. ``progress_cb`` is invoked (throttled) with the latest
+    output line so the job row can show live progress.
+
+    Raises RuntimeError with the output tail on non-zero exit or a watchdog kill.
+    """
     cmd = [sys.executable, str(harness / "triage.py"), subcmd, *args]
     log_lines.append("$ triage.py " + subcmd + " " + " ".join(args))
     log.info("triage_run: %s", " ".join(cmd))
-    proc = subprocess.run(cmd, cwd=str(harness), capture_output=True, text=True, timeout=timeout)
-    tail = (proc.stdout or "")[-4000:] + (proc.stderr or "")[-4000:]
-    if tail.strip():
-        log_lines.append(tail.strip()[-4000:])
-    if proc.returncode != 0:
-        raise RuntimeError(f"harness {subcmd} exited {proc.returncode}: {(proc.stderr or proc.stdout)[-800:]}")
+
+    proc = subprocess.Popen(
+        cmd, cwd=str(harness),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
+    )
+
+    # A reader thread drains the pipe into a queue so the main loop can wake on a
+    # short poll and check the clocks even while the child is silent (a blocking
+    # readline could never time out). Portable across POSIX and Windows.
+    lines: "queue.Queue[str | None]" = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.put(line.rstrip("\n"))
+        finally:
+            lines.put(None)  # EOF sentinel
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+
+    tail: "collections.deque[str]" = collections.deque(maxlen=_HARNESS_TAIL_LINES)
+    now = time.time()
+    start = last_activity = last_progress = now
+    poll = max(1.0, min(5.0, (inactivity_timeout / 4) if inactivity_timeout else 5.0))
+    kill_reason: str | None = None
+
+    while True:
+        now = time.time()
+        if now - start > timeout:
+            kill_reason = f"exceeded hard cap of {timeout}s"
+            break
+        if inactivity_timeout and now - last_activity > inactivity_timeout:
+            kill_reason = f"no output for {inactivity_timeout}s (stalled)"
+            break
+        try:
+            line = lines.get(timeout=poll)
+        except queue.Empty:
+            continue
+        if line is None:
+            break  # stream closed — the child is exiting
+        last_activity = time.time()
+        tail.append(line)
+        if progress_cb and last_activity - last_progress >= _PROGRESS_THROTTLE_S:
+            last_progress = last_activity
+            try:
+                progress_cb(line)
+            except Exception:  # progress is best-effort, never fatal
+                pass
+
+    if kill_reason:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        while True:  # drain whatever was emitted before the kill
+            try:
+                extra = lines.get_nowait()
+            except queue.Empty:
+                break
+            if extra is not None:
+                tail.append(extra)
+        log_lines.extend(tail)
+        raise RuntimeError(
+            f"harness {subcmd} killed: {kill_reason}; last output:\n" + "\n".join(list(tail)[-20:])
+        )
+
+    rc = proc.wait()
+    reader.join(timeout=5)
+    log_lines.extend(tail)
+    if rc != 0:
+        raise RuntimeError(f"harness {subcmd} exited {rc}:\n" + "\n".join(list(tail)[-20:]))
 
 
 def _discover_cases(cases_dir: Path) -> list[Path]:
@@ -217,11 +316,25 @@ def run_triage(
     llm_api_key: str | None = None,
     collect_timeout: int = 7200,
     stage_timeout: int = 3600,
+    llm_stage_timeout: int | None = None,
+    stage_inactivity_timeout: int | None = None,
 ) -> dict:
-    """Run the harness against *evidence_path* and ingest the result into *case_id*. Returns a status dict."""
+    """Run the harness against *evidence_path* and ingest the result into *case_id*. Returns a status dict.
+
+    The LLM stages (sweep/ask) are governed by an inactivity watchdog, not the
+    wall-clock ``stage_timeout``: ``stage_inactivity_timeout`` kills a stage that
+    goes silent (default 600s — comfortably above the slowest legitimate single
+    model call), while ``llm_stage_timeout`` is a generous absolute backstop
+    (default 4h). Both can be tuned without a code change via the environment
+    (``TRIAGE_STAGE_INACTIVITY`` / ``TRIAGE_LLM_STAGE_TIMEOUT``).
+    """
     t0 = time.time()
     prog = _Progress(job_id)
     log_lines: list[str] = []
+    if llm_stage_timeout is None:
+        llm_stage_timeout = int(os.environ.get("TRIAGE_LLM_STAGE_TIMEOUT", "14400"))
+    if stage_inactivity_timeout is None:
+        stage_inactivity_timeout = int(os.environ.get("TRIAGE_STAGE_INACTIVITY", "600"))
     try:
         if evidence_kind not in KINDS:
             raise ValueError(f"unknown evidence kind {evidence_kind!r}; one of {sorted(KINDS)}")
@@ -257,7 +370,8 @@ def run_triage(
         prog.set("collect", 10, kind=evidence_kind, label=label)
         subcmd, pre = KINDS[evidence_kind]["build"](label, str(evidence), cases_dir)
         primary = pre + (collect_extra if takes_common else []) + llm
-        _run_harness(harness, subcmd, primary, collect_timeout, log_lines)
+        _run_harness(harness, subcmd, primary, collect_timeout, log_lines,
+                     progress_cb=lambda ln: prog.set("collect", 10, last=ln[-200:]))
         cases = _discover_cases(cases_dir)
         if not cases:
             raise RuntimeError(f"harness {subcmd} produced no case (no findings.jsonl under {cases_dir})")
@@ -270,7 +384,9 @@ def run_triage(
             for cd in cases:
                 _run_harness(harness, "sweep",
                              ["--case", str(cd), "--out", str(cd / "llm_sweep")] + llm,
-                             stage_timeout, log_lines)
+                             llm_stage_timeout, log_lines,
+                             inactivity_timeout=stage_inactivity_timeout,
+                             progress_cb=lambda ln: prog.set("sweep", 50, last=ln[-200:]))
             prog.mark("sweep", "done")
         if run_ask:
             prog.set("ask", 60)
@@ -278,7 +394,9 @@ def run_triage(
             for cd in cases:
                 _run_harness(harness, "ask",
                              ["--input", str(cd), "--out", str(cd / "ask"), "--questions", qset] + llm,
-                             stage_timeout, log_lines)
+                             llm_stage_timeout, log_lines,
+                             inactivity_timeout=stage_inactivity_timeout,
+                             progress_cb=lambda ln: prog.set("ask", 60, last=ln[-200:]))
             prog.mark("ask", "done")
 
         # 3. export -------------------------------------------------------------------
