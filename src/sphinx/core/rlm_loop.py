@@ -7,6 +7,8 @@ import logging
 import time
 from typing import Any
 
+import psycopg
+
 from sphinx.core.config import Settings
 from sphinx.core.db import get_cursor
 from sphinx.core.evidence_tools import classify_citations
@@ -88,13 +90,35 @@ def _store_finding(
     ``citations`` are integer database record ids; ``file_citations`` are raw
     evidence-file references (``path`` or ``path:line``) for findings drawn from
     files the task read directly.
+
+    The explicit ``::int[]`` / ``::text[]`` casts keep an empty list from being
+    sent as an untyped parameter. If the ``file_citations`` column is absent
+    (migration 017 not yet applied on this db — e.g. the api service was never
+    restarted after the pull), the finding is still stored without its file
+    references rather than lost, and the operator is told to apply the migration.
     """
+    citations = citations or []
+    file_citations = file_citations or []
     with get_cursor() as cur:
-        cur.execute(
-            """INSERT INTO findings (case_id, task_id, title, body, evidence_ids, file_citations)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
-            (case_id, task_id, summary[:200], summary, citations, file_citations or []),
-        )
+        try:
+            cur.execute(
+                """INSERT INTO findings (case_id, task_id, title, body, evidence_ids, file_citations)
+                   VALUES (%s, %s, %s, %s, %s::int[], %s::text[])""",
+                (case_id, task_id, summary[:200], summary, citations, file_citations),
+            )
+        except psycopg.errors.UndefinedColumn:
+            cur.connection.rollback()
+            log.error(
+                "Task %d: findings.file_citations column missing — apply migration 017 "
+                "(restart the api service so bootstrap runs). Storing finding without "
+                "file citations.",
+                task_id,
+            )
+            cur.execute(
+                """INSERT INTO findings (case_id, task_id, title, body, evidence_ids)
+                   VALUES (%s, %s, %s, %s, %s::int[])""",
+                (case_id, task_id, summary[:200], summary, citations),
+            )
         cur.connection.commit()
 
 
@@ -289,11 +313,17 @@ def run_task(
 
     # Finalize
     if final_result:
-        _update_task_status(task_id, "done")
         summary = final_result.get("summary", "Investigation complete.")
         citations = final_result.get("citations", [])
         file_citations = final_result.get("file_citations", [])
-        _store_finding(case_id, task_id, summary, citations, file_citations)
+        # The investigation itself succeeded. A storage failure must never flip a
+        # completed task to "failed" (via run_task_async's catch-all) or discard
+        # the verdict — log it and still mark the task done.
+        try:
+            _store_finding(case_id, task_id, summary, citations, file_citations)
+        except Exception as e:
+            log.error("Task %d: storing finding failed (%s); marking done anyway", task_id, e)
+        _update_task_status(task_id, "done")
         return {
             "status": "done",
             "steps": step,
