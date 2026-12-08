@@ -30,25 +30,33 @@ log = logging.getLogger(__name__)
 # evidence kind -> how to build the primary harness command.
 #   builder(label, evidence, cases_dir) -> (subcommand, args-before-common)
 # scan writes its one case straight to --out; the others write <cases_dir>/<name>.
+# "common": the subcommand accepts the harness's _add_common group (--iocs, --incident-start, ...).
+# Only scan and artifacts do; wintriage/winevt/memory-import take the LLM flags only, so handing
+# them --incident-start / --iocs makes argparse reject the whole command.
 KINDS: dict[str, dict] = {
     "linux_image": {
         "label": "Linux disk image (mounted root)",
+        "common": True,
         "build": lambda lbl, ev, cases: ("scan", ["--root", ev, "--host", lbl, "--out", str(cases / lbl)]),
     },
     "artifacts": {
         "label": "Collected-files folder (EXE/DLL/scripts/EVTX/archives)",
+        "common": True,
         "build": lambda lbl, ev, cases: ("artifacts", ["--input", ev, "--cases", str(cases), "--name", lbl]),
     },
     "windows_volume": {
         "label": "Windows volume (mounted NTFS or extracted folder)",
+        "common": False,
         "build": lambda lbl, ev, cases: ("wintriage", ["--root", ev, "--cases", str(cases), "--host", lbl]),
     },
     "winevt": {
         "label": "Windows event logs (.evtx files/dir)",
+        "common": False,
         "build": lambda lbl, ev, cases: ("winevt", ["--evtx", ev, "--cases", str(cases), "--host", lbl]),
     },
     "memory": {
         "label": "Memory triage run (Volatility4AirGap output)",
+        "common": False,
         "build": lambda lbl, ev, cases: ("memory-import", ["--run", ev, "--cases", str(cases), "--host", lbl]),
     },
 }
@@ -230,18 +238,26 @@ def run_triage(
         cases_dir.mkdir(parents=True, exist_ok=True)
 
         llm = _llm_args(use_llm, llm_url, llm_model, llm_api_key)
-        common = list(llm)
+        # --iocs / --incident-start / extra_args are the harness _add_common group; only the
+        # kinds flagged "common" (scan, artifacts) accept them. The LLM flags go to every kind.
+        collect_extra: list[str] = []
         for ioc in iocs or []:
-            common += ["--iocs", ioc]
+            collect_extra += ["--iocs", ioc]
         if incident_start:
-            common += ["--incident-start", incident_start]
+            collect_extra += ["--incident-start", incident_start]
         if extra_args:
-            common += list(extra_args)
+            collect_extra += list(extra_args)
+        takes_common = bool(KINDS[evidence_kind].get("common"))
+        if collect_extra and not takes_common:
+            log_lines.append(
+                f"note: {evidence_kind} ignores --iocs/--incident-start (its harness subcommand "
+                f"doesn't accept them)")
 
         # 1. primary collection/triage ------------------------------------------------
         prog.set("collect", 10, kind=evidence_kind, label=label)
         subcmd, pre = KINDS[evidence_kind]["build"](label, str(evidence), cases_dir)
-        _run_harness(harness, subcmd, pre + common, collect_timeout, log_lines)
+        primary = pre + (collect_extra if takes_common else []) + llm
+        _run_harness(harness, subcmd, primary, collect_timeout, log_lines)
         cases = _discover_cases(cases_dir)
         if not cases:
             raise RuntimeError(f"harness {subcmd} produced no case (no findings.jsonl under {cases_dir})")

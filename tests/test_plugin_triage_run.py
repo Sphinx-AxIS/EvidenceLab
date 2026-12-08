@@ -164,6 +164,45 @@ def test_sweep_ask_skipped_without_llm(monkeypatch, harness, evidence, tmp_path)
     assert not any(c[2] in ("sweep", "ask") for c in calls)
 
 
+def test_memory_kind_omits_collection_flags(monkeypatch, harness, evidence, tmp_path):
+    """memory-import takes the LLM flags only; --incident-start/--iocs must not reach it (argparse
+    rejects the whole command otherwise). scan/artifacts still get them (they use _add_common)."""
+    (evidence / "mem-run").mkdir()
+    calls: list = []
+    _install_fake_run(monkeypatch, calls)
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+    monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
+
+    res = R.run_triage(
+        case_id="C1", evidence_path="mem-run", evidence_kind="memory",
+        host_label="pxy02", use_llm=False, incident_start="2026-10-28T06:37",
+        iocs=["/evidence/iocs/c.json"], job_id=None,
+        work_dir=str(tmp_path / "work"), harness_dir=str(harness), evidence_root=str(evidence),
+    )
+    assert res["status"] == "ok"
+    mi = next(c for c in calls if c[2] == "memory-import")
+    assert "--incident-start" not in mi
+    assert "--iocs" not in mi
+    assert "--no-llm" in mi
+
+
+def test_collection_flags_reach_scan(monkeypatch, harness, evidence, tmp_path):
+    calls: list = []
+    _install_fake_run(monkeypatch, calls)
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+    monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
+
+    R.run_triage(
+        case_id="C1", evidence_path="web01-root", evidence_kind="linux_image",
+        host_label="web01", use_llm=False, incident_start="2026-10-28T06:37",
+        iocs=["/evidence/iocs/c.json"], job_id=None,
+        work_dir=str(tmp_path / "work"), harness_dir=str(harness), evidence_root=str(evidence),
+    )
+    scan = next(c for c in calls if c[2] == "scan")
+    assert "--incident-start" in scan and "2026-10-28T06:37" in scan
+    assert "--iocs" in scan
+
+
 def test_unknown_kind_is_an_error(harness, evidence):
     res = R.run_triage(case_id="C1", evidence_path="web01-root", evidence_kind="nope",
                        harness_dir=str(harness), evidence_root=str(evidence), job_id=None)
