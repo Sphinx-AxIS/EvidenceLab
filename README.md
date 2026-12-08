@@ -140,8 +140,13 @@ Key environment variables (see `.env.example`):
 
 PCAP conversion runs inside the isolated REPL container, but derived Suricata, Zeek, and tshark records are written back through a dedicated internal ingest connection. The interactive REPL session remains on the restricted `sphinx_repl` role.
 | `JWT_SECRET` | Secret for signing auth tokens | `changeme-...` |
-| `LM_STUDIO_URL` | LM Studio API endpoint | `http://localhost:1234/v1` |
+| `LM_STUDIO_URL` | REPL/sandbox LLM endpoint — routed through the api `/llm` proxy | `http://api:8000/llm/v1` |
 | `LLM_MODEL` | Model name for LM Studio | `qwen2.5-coder-32b-instruct` |
+| `LLM_UPSTREAM_URL` | **api only** — real model base URL (no `/v1`) the `/llm` proxy forwards to, e.g. `http://192.168.76.1:1234` | _(unset)_ |
+| `LLM_UPSTREAM_API_KEY` | **api only** — bearer token the real model needs, if any | _(unset)_ |
+| `LLM_PROXY_TOKEN` | Shared secret guarding the `/llm` proxy (api enforces it; the harness in repl sends it) | _(unset)_ |
+| `TRIAGE_LLM_URL` | Harness LLM base for Run Triage sweep/ask (no `/v1`) | `http://api:8000/llm` |
+| `TRIAGE_LLM_MODEL` | Model id the harness asks the upstream to use | _(harness default)_ |
 | `RLM_MAX_STEPS` | Max steps per investigation task | `15` |
 | `SPHINX_PORT` | Host port for the web UI | `8000` |
 

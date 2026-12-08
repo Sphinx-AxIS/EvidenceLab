@@ -379,6 +379,21 @@ are written back as `triage_*` records tagged with the run's background job.
    They are mounted read-only at `/opt/harness` and `/evidence` inside the containers.
 4. Recreate the stack: `cd docker && docker compose up -d`.
 
+**LLM for Sweep / Ask (optional).** The REPL container is sealed off from the network, so it reaches a
+model only through the api container's `/llm` proxy — api is the one component trusted with egress. Point
+api at your OpenAI-style server (LM Studio, llama.cpp, vLLM) using its base URL **without** `/v1`, in
+`docker/.env`:
+
+- `LLM_UPSTREAM_URL=http://<model-host>:<port>` — e.g. the analyst's workstation, `http://192.168.76.1:1234`
+- `TRIAGE_LLM_MODEL=<model id the server serves>`
+- `LLM_PROXY_TOKEN=<any secret>` — recommended: the api port is published on the host, so this stops anyone
+  else on the network using the proxy (the harness sends it automatically).
+- `LLM_UPSTREAM_API_KEY=<token>` — only if your model server itself needs one.
+
+The model must listen on `0.0.0.0` (not just loopback) and be allowed through any firewall. Recreate after
+changing these: `docker compose up -d --force-recreate api repl`. Verify egress from api:
+`docker compose exec api python -c "import urllib.request,json; print([m['id'] for m in json.load(urllib.request.urlopen('http://<model-host>:<port>/v1/models'))['data']])"`.
+
 **Running a triage.** Open a case and choose **Run Triage**:
 
 1. Pick the **evidence kind** — Linux disk image (mounted root), collected-files folder, Windows volume

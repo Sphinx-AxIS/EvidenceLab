@@ -86,6 +86,7 @@ def create_app() -> FastAPI:
     from sphinx.core.task_runner import router as task_router
     from sphinx.core.ingest_routes import router as ingest_router
     from sphinx.core.analytics_routes import router as analytics_router
+    from sphinx.core.llm_proxy import router as llm_proxy_router
 
     app.include_router(auth_router)
     app.include_router(case_router)
@@ -93,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(task_router)
     app.include_router(ingest_router)
     app.include_router(analytics_router)
+    app.include_router(llm_proxy_router)
 
     # ── SSE streaming ─────────────────────────────
     from sphinx.core.sse import router as sse_router

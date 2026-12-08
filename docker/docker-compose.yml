@@ -48,6 +48,11 @@ services:
       PYTHONUNBUFFERED: "1"
       REPL_SOCKET: /tmp/repl/sphinx_repl.sock
       EVIDENCE_ROOT: /evidence
+      # LLM egress proxy (/llm). api is the only container that may reach the model. Point this at the
+      # off-box OpenAI-style server (base URL WITHOUT /v1), e.g. the Windows host: http://192.168.76.1:1234
+      LLM_UPSTREAM_URL: ${LLM_UPSTREAM_URL:-}
+      LLM_UPSTREAM_API_KEY: ${LLM_UPSTREAM_API_KEY:-}
+      LLM_PROXY_TOKEN: ${LLM_PROXY_TOKEN:-}
     volumes:
       - ..:/app
       - repl_socket:/tmp/repl
@@ -72,8 +77,14 @@ services:
       PGPASSWORD: ${REPL_DB_PASSWORD:-repl_changeme}
       PYTHONUNBUFFERED: "1"
       REPL_SOCKET: /tmp/repl/sphinx_repl.sock
-      # LM Studio on host machine
-      LM_STUDIO_URL: http://host.docker.internal:1234/v1
+      # The REPL has no egress of its own: it reaches the model ONLY through the api /llm proxy.
+      # Configure the real upstream on the api service (LLM_UPSTREAM_URL). Set TRIAGE_LLM_MODEL in
+      # docker/.env to a model id the upstream serves. The harness client appends /v1, so its base is
+      # .../llm (no /v1); the REPL sandbox expects /v1 in its URL, so it gets .../llm/v1.
+      TRIAGE_LLM_URL: ${TRIAGE_LLM_URL:-http://api:8000/llm}
+      TRIAGE_LLM_MODEL: ${TRIAGE_LLM_MODEL:-}
+      TRIAGE_LLM_API_KEY: ${LLM_PROXY_TOKEN:-}
+      LM_STUDIO_URL: ${LM_STUDIO_URL:-http://api:8000/llm/v1}
       # forensic-triage-harness (bind-mounted below) and the evidence root it may read
       HARNESS_DIR: /opt/harness
       EVIDENCE_ROOT: /evidence
