@@ -139,6 +139,13 @@ class ReplRunner:
             "result": None,
         }
 
+        # Read-only evidence filesystem tools (list/read/grep/hash), confined to
+        # EVIDENCE_ROOT. The implementations open files internally; because they
+        # are injected callables (not names the model's code mentions), the AST
+        # lock's ban on `open` does not apply to them.
+        from sphinx.core.evidence_tools import build_evidence_tools
+        self._globals.update(build_evidence_tools())
+
     def _set_rls_context(self, cur) -> None:
         """Set the RLS session variable for case scoping."""
         case_ids_csv = ",".join(self._readable_case_ids())

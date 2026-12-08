@@ -235,6 +235,12 @@ def _init_namespace(
         "result": None,
     })
 
+    # Read-only filesystem tools over the case's evidence mount (list/read/grep/hash),
+    # confined to EVIDENCE_ROOT. Lets the model read the raw files a case was built
+    # from, not just what an ingest landed in the database.
+    from sphinx.core.evidence_tools import build_evidence_tools
+    _namespace.update(build_evidence_tools())
+
 
 def execute_code(code: str, timeout: int = 120) -> dict[str, Any]:
     """Execute a code block in the persistent namespace.

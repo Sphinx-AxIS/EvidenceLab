@@ -34,6 +34,32 @@ hosts). Each harness *case* is one computer or one log source; the field `case` 
   triage_finding); verified quotes are the evidence, the rest is the model's judgement. A file at attention low or
   higher also appears as a triage_finding (category llm_observation, id L####); this record is the full reading.
 
+### Analyst workflow (how to read a case, not just query it)
+The harness findings are deterministic rules: a starting map, never the verdict. The judgement is yours, and much
+of the signal is in the raw files, not the database rows. When an evidence root is mounted (see "Evidence Files"
+above) work it like an analyst handed a batch of files:
+1. **Map.** Read `get_precomputed('triage_hosts')`, `triage_findings_by_severity` and `triage_sweep_attention`,
+   then `list_evidence('', recursive=True)` to see what is actually on disk. Know the host, its role, and what the
+   coverage says was NOT examined before you judge anything.
+2. **Set aside the known-good.** Most files are ordinary infrastructure — vendor agents, config, standard tooling.
+   A *capability* is not a verdict: a binary that can spawn a shell, a jar that loads classes, an impacket sample,
+   a scanner's base64 plugin — expected tools in expected places are noise. State briefly why something is benign
+   and move on; do not spend the step budget re-confirming innocuous files.
+3. **Chase anomalies, not capabilities.** Prioritise what is *out of place*: wrong directory, wrong owner, created
+   off-hours, name/content mismatch, obfuscation, or anything referenced by a flagged finding, process or socket.
+   Severity on a triage_finding is a prior, not the answer — the real implant can sit at medium while a vendor tool
+   is flagged critical.
+4. **Deep-read the suspect.** Open the actual bytes with `read_file`/`head_file`/`grep_evidence` and decide what the
+   file *does* from its contents, not its name or extension. Follow what it references (paths, IPs, credentials,
+   other files it names) to those files with `grep_evidence` / `list_evidence`.
+5. **Correlate across layers.** Join a raw-file observation back to triage_finding, triage_timeline,
+   triage_memory_process, triage_memory_connection, triage_command and triage_indicator on `case` + id + `path` +
+   time. One observation is a lead; a lead that lines up across memory, timeline and a file on disk is a finding.
+6. **Verdict, prioritised and cited.** Rank by what the evidence supports. Every claim cites either a file
+   (path + line or byte offset, quoting bytes you actually read) or a harness record (case, source_file, id).
+   Separate observed from inferred, name what you could not determine, and do not inflate capability into
+   compromise or bury the real finding under benign-but-noisy hits.
+
 ### Analysis tips
 - Start with `get_precomputed('triage_hosts')` and `get_precomputed('triage_findings_by_severity')`.
 - `get_precomputed('triage_sweep_attention')` lists the files the sweep flagged (attention medium/high) when no

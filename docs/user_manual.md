@@ -269,6 +269,26 @@ Tasks are AI-powered investigation queries. When you create a task, the LLM rece
 4. Each step is logged in a **worklog** for full transparency.
 5. When the LLM reaches a conclusion, it produces a **finding** with evidence citations and MITRE ATT&CK technique mappings.
 
+#### Reading raw evidence files (triage cases)
+
+A task is not limited to the database. When a case has evidence mounted read-only (the same `/evidence` path **Run
+Triage** uses), the reasoning loop also gets a set of **read-only filesystem tools** so it can read the raw files a
+case was built from — the ones an ingest only summarises, or does not land in a row at all (process dumps, strings,
+config, scripts, jars, binaries, logs):
+
+- `list_evidence(subpath, pattern, recursive)` — list files and folders;
+- `read_file(path, max_bytes, offset)` / `head_file(path, lines)` / `tail_file(path, lines)` — read the bytes;
+- `grep_evidence(pattern, subpath, glob, regex)` — search files line by line;
+- `hash_file(path)` / `stat_file(path)` — identify and pivot on a file;
+- `evidence_roots()` — the directories it may read.
+
+Every path is confined to the evidence root: the tools resolve symlinks and refuse anything that lands outside it,
+only ever open files for reading (no write, no execute), and cap how much they read. For a triage case the loop is
+also given a DFIR analyst workflow — map the host, set aside the known-good, chase what is out of place, deep-read
+the suspect files, correlate across memory/timeline/disk, and give a prioritised verdict with each claim cited to a
+file path and line (quoting the bytes it actually read) or a harness record. This is how a free-text task can act as
+a file analyst over the evidence, not only a database query.
+
 ### Creating a Task
 
 1. Click **+ New Task**.

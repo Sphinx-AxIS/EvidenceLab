@@ -97,6 +97,35 @@ def build_system_prompt(
         "- `recall(key)` — retrieve a previously stashed value\n"
     )
 
+    # Evidence filesystem tools — only advertised when a read-only evidence root
+    # is actually mounted for this case. These read the raw files a case was built
+    # from, which an ingest does not necessarily land in the database.
+    try:
+        from sphinx.core.evidence_tools import build_evidence_tools
+        evidence_roots = build_evidence_tools()["EVIDENCE_ROOTS"]
+    except Exception:
+        evidence_roots = []
+    if evidence_roots:
+        sections.append("## Evidence Files (read-only)\n")
+        sections.append(
+            f"The raw evidence is mounted read-only at: {', '.join(evidence_roots)}. "
+            "These tools read it directly — paths are confined to that root, there is "
+            "no write or execute, and reads are size-capped. Use them to read what the "
+            "database rows only summarise or do not contain at all.\n"
+            "- `evidence_roots()` — the directories you may read\n"
+            "- `list_evidence(subpath='', pattern='*', recursive=False)` — list files/dirs "
+            "(dicts: name, path, kind, size, mtime)\n"
+            "- `stat_file(path)` — size/mtime/kind of one path without reading it\n"
+            "- `read_file(path, max_bytes=1000000, offset=0, as_text=True)` — read a file; "
+            "returns a header line (path + byte window) then the bytes; raise `offset` to page on\n"
+            "- `head_file(path, lines=200)` / `tail_file(path, lines=50)` — first/last lines\n"
+            "- `grep_evidence(pattern, subpath='', glob='*', regex=False)` — search files line "
+            "by line (dicts: path, line_no, line)\n"
+            "- `hash_file(path, algo='sha256')` — hash a file to identify or pivot on it\n"
+            "Cite a file finding as path + line/byte offset, and quote the exact bytes you read "
+            "— never a remembered or paraphrased line.\n"
+        )
+
     # Mode context
     if mode == "correlator" and source_cases:
         sections.append("## Mode: Cross-Case Correlator\n")

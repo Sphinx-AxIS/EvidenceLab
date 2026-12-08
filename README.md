@@ -147,6 +147,8 @@ PCAP conversion runs inside the isolated REPL container, but derived Suricata, Z
 | `LLM_PROXY_TOKEN` | Shared secret guarding the `/llm` proxy (api enforces it; the harness in repl sends it) | _(unset)_ |
 | `TRIAGE_LLM_URL` | Harness LLM base for Run Triage sweep/ask (no `/v1`) | `http://api:8000/llm` |
 | `TRIAGE_LLM_MODEL` | Model id the harness asks the upstream to use | _(harness default)_ |
+| `EVIDENCE_ROOT` | Read-only evidence path the Run Triage run and a task's evidence-file tools may read | `/evidence` |
+| `SPHINX_EVIDENCE_ROOTS` | Optional comma-separated override when a task should read more than one evidence root | _(uses `EVIDENCE_ROOT`)_ |
 | `RLM_MAX_STEPS` | Max steps per investigation task | `15` |
 | `SPHINX_PORT` | Host port for the web UI | `8000` |
 
