@@ -88,6 +88,22 @@ def test_prepare_keeps_every_field_and_normalises_a_few():
     assert ts == datetime(2026, 10, 28, 5, 43, tzinfo=UTC)
 
 
+def test_prepare_strips_nul_so_jsonb_accepts_binary_tainted_findings():
+    # A scan finding whose excerpt ran off printable text into raw binary: NUL
+    # (U+0000) + a U+FFFD replacement char, nested in lists and dict keys.
+    # PostgreSQL jsonb cannot store U+0000, so prepare() must remove every NUL
+    # while keeping the surrounding text (and U+FFFD) intact.
+    raw = {"_record_type": "triage_finding", "id": "F9", "severity": "high", "title": "log excerpt",
+           "evidence": {"excerpt": 'level":"DEBUG"}�g\x00\t\x00 more',
+                        "nested": ["a\x00b", {"k\x00": "v\x00"}]}}
+    rec, _ = ingest.prepare("triage_finding", raw)
+    dumped = json.dumps(rec, default=str)
+    assert "\x00" not in dumped and "\\u0000" not in dumped          # jsonb would accept this
+    assert rec["evidence"]["excerpt"] == 'level":"DEBUG"}�g\t more'   # NUL gone, U+FFFD kept
+    assert rec["evidence"]["nested"] == ["ab", {"k": "v"}]           # list items and dict keys cleaned
+    assert ingest.strip_nul("no nul here") == "no nul here"          # untouched fast path
+
+
 def test_guess_type_from_the_harness_fields():
     assert ingest.guess_type({"host": "x", "hostinfo": {}, "coverage": []}) == "triage_host"
     assert ingest.guess_type({"id": "F1", "severity": "high", "title": "t"}) == "triage_finding"

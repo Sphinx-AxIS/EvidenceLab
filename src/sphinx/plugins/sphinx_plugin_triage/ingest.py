@@ -97,6 +97,22 @@ def guess_type(raw: dict) -> str | None:
     return None
 
 
+def strip_nul(obj):
+    """Recursively drop U+0000 (NUL) from every string in a record. PostgreSQL
+    jsonb/text cannot store a NUL, so a finding that captured raw binary -- e.g.
+    a log or hexdump excerpt that ran off the end of printable text -- otherwise
+    fails the insert with 'unsupported Unicode escape sequence \\u0000'. NUL
+    carries no forensic meaning in a quoted excerpt, so removing it is safe; the
+    surrounding text (and any U+FFFD replacement chars) is kept intact."""
+    if isinstance(obj, str):
+        return obj.replace("\x00", "") if "\x00" in obj else obj
+    if isinstance(obj, dict):
+        return {(k.replace("\x00", "") if isinstance(k, str) else k): strip_nul(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [strip_nul(v) for v in obj]
+    return obj
+
+
 def prepare(record_type: str, raw: dict) -> tuple[dict, datetime | None]:
     """The record as stored (every harness field kept, bundle marker removed, a few normalised aliases) and its time."""
     rec = {k: v for k, v in raw.items() if k != "_record_type"}
@@ -139,6 +155,7 @@ def prepare(record_type: str, raw: dict) -> tuple[dict, datetime | None]:
                     flat += [str(v) for v in vals if v]
             if flat:
                 rec["referenced"] = flat
+    rec = strip_nul(rec)  # jsonb cannot store U+0000; drop it before dump/insert and entity extraction
     ts = None
     for key in RECORD_TYPES.get(record_type, ("timestamp",)):
         ts = parse_ts(rec.get(key))
