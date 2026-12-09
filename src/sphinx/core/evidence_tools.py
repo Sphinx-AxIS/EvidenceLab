@@ -345,6 +345,28 @@ def classify_citations(citations, roots: list[str] | None = None):
     return list(dict.fromkeys(record_ids)), list(dict.fromkeys(file_refs)), dropped
 
 
+# Files that merely *describe* an evidence collection — a table of contents, not
+# the evidence. A verdict resting only on these has not examined what was
+# collected (the reported failure: a model read run-manifest.json and stopped).
+_INDEX_CITATION_NAMES = {
+    "findings.json", "summary.txt", "summary.json", "summary.md",
+    "scan_status.json", "host_state.json", "report.md", "report.txt",
+    "report.json", "index.json", "index.html", "index.txt",
+}
+
+
+def is_index_citation(ref: str) -> bool:
+    """True when a cited file is an index / manifest / report that describes the
+    evidence rather than being the evidence itself. Used by the task loop's
+    depth guard to reject a verdict whose only support is a manifest."""
+    path = ref.rsplit(":", 1)[0] if _re.search(r":\d+(?:-\d+)?$", ref) else ref
+    base = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    if base in _INDEX_CITATION_NAMES:
+        return True
+    return ("manifest" in base) or base.startswith("readme") \
+        or base.endswith("_report.md") or base.endswith("-report.md")
+
+
 # --- small helpers ----------------------------------------------------------
 def _entry(roots: list[Path], p: Path) -> dict:
     try:

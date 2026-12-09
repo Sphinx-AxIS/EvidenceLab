@@ -126,6 +126,12 @@ def build_system_prompt(
             "- `hash_file(path, algo='sha256')` — hash a file to identify or pivot on it\n"
             "Cite a file finding as path + line/byte offset, and quote the exact bytes you read "
             "— never a remembered or paraphrased line.\n"
+            "A manifest, report or index file (run-manifest.json, analysis-manifest.json, "
+            "findings.json, report.md, summary.txt and the like) is a table of contents listing "
+            "what was collected — it is NOT the evidence. Read one only to find the real artifacts, "
+            "then open those (the Volatility plugin outputs, logs, and process / network / timeline "
+            "tables) and base every finding on what they contain. A verdict citing only a manifest "
+            "will be rejected.\n"
         )
 
     # Mode context

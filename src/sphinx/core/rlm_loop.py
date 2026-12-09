@@ -11,7 +11,7 @@ import psycopg
 
 from sphinx.core.config import Settings
 from sphinx.core.db import get_cursor
-from sphinx.core.evidence_tools import classify_citations
+from sphinx.core.evidence_tools import classify_citations, is_index_citation
 from sphinx.core.planner import (
     build_first_step_message,
     build_step_message,
@@ -257,6 +257,23 @@ def run_task(
             # Placeholders and unresolvable paths are dropped; accept the result
             # as long as at least one real citation of either kind survives.
             record_ids, file_refs, _dropped = classify_citations(result_val.get("citations", []))
+            # Depth guard: a verdict whose only evidence is index/manifest/report
+            # files (which just list what was collected) has not actually examined
+            # the evidence. Require at least one substantive citation — a database
+            # record, or an evidence file that is not a manifest/index.
+            if not record_ids and file_refs and all(is_index_citation(f) for f in file_refs):
+                log.warning("Task %d step %d: rejected — verdict cites only index/manifest files (%s)",
+                            task_id, step, ", ".join(file_refs[:5]))
+                messages.append({"role": "assistant", "content": f"```python\n{step_result.get('stdout', '')}\n```"})
+                messages.append({"role": "user", "content": (
+                    "Your result was rejected: every file you cited is an index/manifest/report "
+                    f"({', '.join(file_refs[:5])}). A manifest is a table of contents — it lists "
+                    "what was collected, not the evidence itself. Open the artifacts it points to "
+                    "(the Volatility plugin outputs, logs, and the process / network / timeline "
+                    "tables), read them, and base your verdict on what they contain. Cite those "
+                    "files (or their database record IDs), not the manifest."
+                )})
+                continue
             if record_ids or file_refs:
                 if len(record_ids) > 100:
                     log.warning("Task %d: capping record citations from %d to 100", task_id, len(record_ids))
