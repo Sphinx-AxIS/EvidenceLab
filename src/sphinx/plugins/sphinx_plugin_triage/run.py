@@ -58,13 +58,13 @@ KINDS: dict[str, dict] = {
     "windows_volume": {
         "label": "Windows volume (mounted NTFS or extracted folder)",
         "common": False,
-        "home_net": False,
+        "home_net": True,
         "build": lambda lbl, ev, cases: ("wintriage", ["--root", ev, "--cases", str(cases), "--host", lbl]),
     },
     "winevt": {
         "label": "Windows event logs (.evtx files/dir)",
         "common": False,
-        "home_net": False,
+        "home_net": True,
         "build": lambda lbl, ev, cases: ("winevt", ["--evtx", ev, "--cases", str(cases), "--host", lbl]),
     },
     "memory": {
@@ -75,9 +75,10 @@ KINDS: dict[str, dict] = {
     },
 }
 
-# Harness subcommands that accept --home-net (org-owned routable ranges treated as internal):
-# scan and artifacts via _add_common, and memory-import which takes it explicitly. wintriage/winevt
-# do not, so the flag is withheld for those kinds (argparse would reject it).
+# All harness triage subcommands accept --home-net (org-owned routable ranges treated as internal):
+# scan/artifacts via _add_common, and memory-import/wintriage/winevt which take it explicitly. The
+# per-kind "home_net" flag and the withhold logic in run_triage stay so a future kind that doesn't
+# accept it is handled safely rather than crashing argparse.
 
 STAGES = ["collect", "sweep", "ask", "export", "ingest", "done"]
 

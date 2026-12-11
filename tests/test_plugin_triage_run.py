@@ -203,11 +203,12 @@ def test_memory_kind_omits_collection_flags(monkeypatch, harness, evidence, tmp_
     assert "--no-llm" in mi
 
 
-def test_home_net_reaches_scan_and_memory_not_windows(monkeypatch, harness, evidence, tmp_path):
-    """Case HOME_NET reaches the harness as --home-net for kinds whose subcommand accepts it
-    (scan, memory-import) and is withheld from wintriage (argparse would reject it)."""
+def test_home_net_reaches_all_triage_kinds(monkeypatch, harness, evidence, tmp_path):
+    """Case HOME_NET reaches the harness as --home-net for every triage kind that classifies IPs:
+    scan, memory-import, wintriage and winevt all accept it now (consistency)."""
     (evidence / "mem-run").mkdir()
     (evidence / "winvol").mkdir()
+    (evidence / "evtx").mkdir()
     monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
     monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
     hn = ["214.28.0.0/16", "164.214.0.0/16"]
@@ -222,18 +223,16 @@ def test_home_net_reaches_scan_and_memory_not_windows(monkeypatch, harness, evid
         )
         return calls
 
-    scan = next(c for c in run("linux_image", "web01-root", "web01") if c[2] == "scan")
-    assert "--home-net" in scan
-    i = scan.index("--home-net")
-    assert scan[i + 1:i + 3] == hn            # both CIDRs, in order, right after the flag
-
-    mi = next(c for c in run("memory", "mem-run", "pxy03") if c[2] == "memory-import")
-    assert "--home-net" in mi
-    j = mi.index("--home-net")
-    assert mi[j + 1:j + 3] == hn
-
-    wt = next(c for c in run("windows_volume", "winvol", "win01") if c[2] == "wintriage")
-    assert "--home-net" not in wt             # wintriage's subcommand doesn't accept it
+    for kind, path, label, sub in [
+        ("linux_image", "web01-root", "web01", "scan"),
+        ("memory", "mem-run", "pxy03", "memory-import"),
+        ("windows_volume", "winvol", "win01", "wintriage"),
+        ("winevt", "evtx", "win02", "winevt"),
+    ]:
+        cmd = next(c for c in run(kind, path, label) if c[2] == sub)
+        assert "--home-net" in cmd, f"{sub} missing --home-net"
+        i = cmd.index("--home-net")
+        assert cmd[i + 1:i + 3] == hn, f"{sub} --home-net args wrong"
 
 
 def test_collection_flags_reach_scan(monkeypatch, harness, evidence, tmp_path):
