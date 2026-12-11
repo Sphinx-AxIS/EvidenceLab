@@ -375,6 +375,7 @@ class ReplHandler(socketserver.StreamRequestHandler):
                             use_llm=msg.get("use_llm", False),
                             iocs=msg.get("iocs"),
                             incident_start=msg.get("incident_start"),
+                            home_net=msg.get("home_net"),
                             extra_args=msg.get("extra_args"),
                             job_id=msg.get("job_id"),
                             llm_url=msg.get("llm_url"),

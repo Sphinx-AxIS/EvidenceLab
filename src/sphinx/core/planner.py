@@ -153,7 +153,14 @@ def build_system_prompt(
         sections.append(f"- ID: {case['id']}\n")
         sections.append(f"- Name: {case['name']}\n")
         if case.get("home_net"):
-            sections.append(f"- HOME_NET: {', '.join(case['home_net'])}\n")
+            _hn = ', '.join(case['home_net'])
+            sections.append(
+                f"- HOME_NET (internal / organization-owned ranges): {_hn}\n"
+                f"  Treat any IP inside these ranges as INTERNAL, even when it is globally routable "
+                f"(these are org-owned public ranges, not RFC1918). Do NOT describe an address in "
+                f"HOME_NET as external, foreign, or attacker infrastructure, and disregard the word "
+                f'"external" in a finding title or field when the address itself falls in HOME_NET. '
+                f"An address is external only if it is outside every HOME_NET range.\n")
         if case.get("victim_ips"):
             sections.append(f"- Victim IPs: {', '.join(case['victim_ips'])}\n")
 

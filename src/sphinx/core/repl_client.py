@@ -131,6 +131,7 @@ class ReplClient:
         use_llm: bool = False,
         iocs: list[str] | None = None,
         incident_start: str | None = None,
+        home_net: list[str] | None = None,
         extra_args: list[str] | None = None,
         job_id: int | None = None,
         llm_url: str | None = None,
@@ -161,6 +162,8 @@ class ReplClient:
             "llm_url": llm_url,
             "llm_model": llm_model,
         }
+        if home_net:
+            msg["home_net"] = home_net
         return self._send(msg)
 
     def test_suricata_rule(

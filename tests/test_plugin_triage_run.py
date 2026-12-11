@@ -203,6 +203,39 @@ def test_memory_kind_omits_collection_flags(monkeypatch, harness, evidence, tmp_
     assert "--no-llm" in mi
 
 
+def test_home_net_reaches_scan_and_memory_not_windows(monkeypatch, harness, evidence, tmp_path):
+    """Case HOME_NET reaches the harness as --home-net for kinds whose subcommand accepts it
+    (scan, memory-import) and is withheld from wintriage (argparse would reject it)."""
+    (evidence / "mem-run").mkdir()
+    (evidence / "winvol").mkdir()
+    monkeypatch.setitem(sys.modules, "psycopg", _fake_psycopg())
+    monkeypatch.setattr(ING, "ingest_case", lambda *a, **k: 1)
+    hn = ["214.28.0.0/16", "164.214.0.0/16"]
+
+    def run(kind, path, label):
+        calls: list = []
+        _install_fake_run(monkeypatch, calls)
+        R.run_triage(
+            case_id="C1", evidence_path=path, evidence_kind=kind,
+            host_label=label, use_llm=False, home_net=hn, job_id=None,
+            work_dir=str(tmp_path / f"work-{label}"), harness_dir=str(harness), evidence_root=str(evidence),
+        )
+        return calls
+
+    scan = next(c for c in run("linux_image", "web01-root", "web01") if c[2] == "scan")
+    assert "--home-net" in scan
+    i = scan.index("--home-net")
+    assert scan[i + 1:i + 3] == hn            # both CIDRs, in order, right after the flag
+
+    mi = next(c for c in run("memory", "mem-run", "pxy03") if c[2] == "memory-import")
+    assert "--home-net" in mi
+    j = mi.index("--home-net")
+    assert mi[j + 1:j + 3] == hn
+
+    wt = next(c for c in run("windows_volume", "winvol", "win01") if c[2] == "wintriage")
+    assert "--home-net" not in wt             # wintriage's subcommand doesn't accept it
+
+
 def test_collection_flags_reach_scan(monkeypatch, harness, evidence, tmp_path):
     calls: list = []
     _install_fake_run(monkeypatch, calls)

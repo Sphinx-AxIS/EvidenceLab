@@ -2966,6 +2966,18 @@ async def triage_run_submit(
     inc = (incident_start or "").strip() or None
     label = (host_label or "").strip() or None
 
+    # HOME_NET for this case (same cases.home_net the dashboard + Suricata use): pass it to the
+    # harness so org-owned routable ranges classify as internal, not external.
+    home_net_list: list[str] | None = None
+    try:
+        with get_cursor() as cur:
+            cur.execute("SELECT home_net FROM cases WHERE id = %s", (case_id,))
+            _hn_row = cur.fetchone()
+            if _hn_row and _hn_row["home_net"]:
+                home_net_list = list(_hn_row["home_net"])
+    except Exception as e:
+        log.warning("triage_run: could not read case home_net: %s", e)
+
     job_id = None
     try:
         with get_cursor() as cur:
@@ -2995,7 +3007,7 @@ async def triage_run_submit(
             result = client.triage_run(
                 case_id, ev, evidence_kind,
                 host_label=label, run_sweep=sweep_b, run_ask=ask_b, use_llm=use_llm_b,
-                iocs=ioc_list, incident_start=inc, job_id=_job_id,
+                iocs=ioc_list, incident_start=inc, home_net=home_net_list, job_id=_job_id,
             )
             status = (result or {}).get("status", "done")
             final = "done" if status in ("ok", "done") else "failed"
@@ -3107,14 +3119,21 @@ async def entity_pivot(
         )
         total_refs = cur.fetchone()["cnt"]
 
-        # Records containing this entity (paginated to avoid timeout)
+        # Records containing this entity (paginated to avoid timeout).
+        # DISTINCT dedupes records where the entity occurs more than once; the ::text cast
+        # must happen outside the DISTINCT, or PostgreSQL rejects ORDER BY r.ts (an expression
+        # not in the DISTINCT select list) with "ORDER BY expressions must appear in select list".
         cur.execute(
-            """SELECT DISTINCT r.id, r.record_type, r.ts::text AS ts
-               FROM entities e
-               JOIN records r ON r.id = e.record_id
-               WHERE e.case_id = %s AND e.value = %s AND e.entity_type = %s
-               ORDER BY r.ts DESC NULLS LAST
-               LIMIT 200""",
+            """SELECT id, record_type, ts::text AS ts
+               FROM (
+                 SELECT DISTINCT r.id, r.record_type, r.ts
+                 FROM entities e
+                 JOIN records r ON r.id = e.record_id
+                 WHERE e.case_id = %s AND e.value = %s AND e.entity_type = %s
+                 ORDER BY r.ts DESC NULLS LAST
+                 LIMIT 200
+               ) sub
+               ORDER BY sub.ts DESC NULLS LAST""",
             (case_id, value, type),
         )
         records = cur.fetchall()

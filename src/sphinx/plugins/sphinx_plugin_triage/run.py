@@ -46,29 +46,38 @@ KINDS: dict[str, dict] = {
     "linux_image": {
         "label": "Linux disk image (mounted root)",
         "common": True,
+        "home_net": True,
         "build": lambda lbl, ev, cases: ("scan", ["--root", ev, "--host", lbl, "--out", str(cases / lbl)]),
     },
     "artifacts": {
         "label": "Collected-files folder (EXE/DLL/scripts/EVTX/archives)",
         "common": True,
+        "home_net": True,
         "build": lambda lbl, ev, cases: ("artifacts", ["--input", ev, "--cases", str(cases), "--name", lbl]),
     },
     "windows_volume": {
         "label": "Windows volume (mounted NTFS or extracted folder)",
         "common": False,
+        "home_net": False,
         "build": lambda lbl, ev, cases: ("wintriage", ["--root", ev, "--cases", str(cases), "--host", lbl]),
     },
     "winevt": {
         "label": "Windows event logs (.evtx files/dir)",
         "common": False,
+        "home_net": False,
         "build": lambda lbl, ev, cases: ("winevt", ["--evtx", ev, "--cases", str(cases), "--host", lbl]),
     },
     "memory": {
         "label": "Memory triage run (Volatility4AirGap output)",
         "common": False,
+        "home_net": True,
         "build": lambda lbl, ev, cases: ("memory-import", ["--run", ev, "--cases", str(cases), "--host", lbl]),
     },
 }
+
+# Harness subcommands that accept --home-net (org-owned routable ranges treated as internal):
+# scan and artifacts via _add_common, and memory-import which takes it explicitly. wintriage/winevt
+# do not, so the flag is withheld for those kinds (argparse would reject it).
 
 STAGES = ["collect", "sweep", "ask", "export", "ingest", "done"]
 
@@ -306,6 +315,7 @@ def run_triage(
     use_llm: bool = False,
     iocs: list[str] | None = None,
     incident_start: str | None = None,
+    home_net: list[str] | None = None,
     extra_args: list[str] | None = None,
     job_id: int | None = None,
     work_dir: str | None = None,
@@ -366,10 +376,21 @@ def run_triage(
                 f"note: {evidence_kind} ignores --iocs/--incident-start (its harness subcommand "
                 f"doesn't accept them)")
 
+        # HOME_NET: the case-level org-owned ranges (same source Suricata uses). Passed to the
+        # harness so routable internal ranges (e.g. 214.28.0.0/16) are classified internal, not
+        # external. Only for kinds whose subcommand accepts --home-net.
+        hn = [c for c in (home_net or []) if str(c).strip()]
+        takes_home_net = bool(KINDS[evidence_kind].get("home_net"))
+        if hn and not takes_home_net:
+            log_lines.append(
+                f"note: {evidence_kind} ignores --home-net (its harness subcommand doesn't accept it)")
+
         # 1. primary collection/triage ------------------------------------------------
         prog.set("collect", 10, kind=evidence_kind, label=label)
         subcmd, pre = KINDS[evidence_kind]["build"](label, str(evidence), cases_dir)
         primary = pre + (collect_extra if takes_common else []) + llm
+        if hn and takes_home_net:
+            primary = primary + ["--home-net", *hn]   # nargs='*', kept last so it consumes only CIDRs
         _run_harness(harness, subcmd, primary, collect_timeout, log_lines,
                      progress_cb=lambda ln: prog.set("collect", 10, last=ln[-200:]))
         cases = _discover_cases(cases_dir)
