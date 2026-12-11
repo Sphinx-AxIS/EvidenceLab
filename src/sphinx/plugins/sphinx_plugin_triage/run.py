@@ -8,7 +8,8 @@ counts and groups them. The harness stays its own repo (bind-mounted read-only a
 here reimplements it.
 
 Pipeline per run:
-  1. a kind-specific harness command (scan / artifacts / wintriage / winevt / memory-import) -> case dir(s)
+  1. a kind-specific harness command (scan / artifacts / wintriage / winevt / memory-import / carbonblack)
+     -> case dir(s)
   2. optional `sweep` and `ask` passes over each case dir (need a model)
   3. `evidencelab-export` -> JSON bundle per case
   4. ingest every bundle into the one EvidenceLab case_id this run belongs to
@@ -42,6 +43,10 @@ _PROGRESS_THROTTLE_S = 10.0
 # "common": the subcommand accepts the harness's _add_common group (--iocs, --incident-start, ...).
 # Only scan and artifacts do; wintriage/winevt/memory-import take the LLM flags only, so handing
 # them --incident-start / --iocs makes argparse reject the whole command.
+# "iocs": accepts --iocs / --incident-start on its own without the rest of _add_common (carbonblack).
+# "auto_label": with no host label from the form, let the harness name the case (carbonblack uses the
+#   hostname in the export, "<host>_cb"); the folder / file name would only say json_proc_docs.
+# "questions": the bundled `ask` question set for this kind (default collected_files).
 KINDS: dict[str, dict] = {
     "linux_image": {
         "label": "Linux disk image (mounted root)",
@@ -71,12 +76,25 @@ KINDS: dict[str, dict] = {
         "label": "Memory triage run (Volatility4AirGap output)",
         "common": False,
         "home_net": True,
+        "questions": "memory_linux",
         "build": lambda lbl, ev, cases: ("memory-import", ["--run", ev, "--cases", str(cases), "--host", lbl]),
+    },
+    "carbonblack": {
+        # the API script's json_proc_docs folder, its CB_Query_Results.xlsx, or the whole run folder
+        # (the harness then reads the JSON and skips the workbook/CSV copies of the same processes)
+        "label": "Carbon Black EDR export (JSON folder, XLSX workbook or run folder)",
+        "common": False,
+        "iocs": True,
+        "home_net": True,
+        "auto_label": True,
+        "questions": "carbonblack",
+        "build": lambda lbl, ev, cases: ("carbonblack", ["--input", ev, "--cases", str(cases)]
+                                         + (["--host", lbl] if lbl else [])),
     },
 }
 
 # All harness triage subcommands accept --home-net (org-owned routable ranges treated as internal):
-# scan/artifacts via _add_common, and memory-import/wintriage/winevt which take it explicitly. The
+# scan/artifacts via _add_common, and memory-import/wintriage/winevt/carbonblack explicitly. The
 # per-kind "home_net" flag and the withhold logic in run_triage stay so a future kind that doesn't
 # accept it is handled safely rather than crashing argparse.
 
@@ -362,20 +380,28 @@ def run_triage(
         cases_dir.mkdir(parents=True, exist_ok=True)
 
         llm = _llm_args(use_llm, llm_url, llm_model, llm_api_key)
-        # --iocs / --incident-start / extra_args are the harness _add_common group; only the
-        # kinds flagged "common" (scan, artifacts) accept them. The LLM flags go to every kind.
-        collect_extra: list[str] = []
-        for ioc in iocs or []:
-            collect_extra += ["--iocs", ioc]
+        # --iocs / --incident-start / extra_args are the harness _add_common group; the kinds flagged
+        # "common" (scan, artifacts) accept all of it, those flagged "iocs" (carbonblack) only the
+        # first two. The LLM flags go to every kind.
+        # --iocs is nargs='*' (not append): repeating the flag would keep only the last file, so every
+        # file goes after one --iocs.
+        ioc_args: list[str] = []
+        ioc_files = [i for i in (iocs or []) if str(i).strip()]
+        if ioc_files:
+            ioc_args += ["--iocs", *ioc_files]
         if incident_start:
-            collect_extra += ["--incident-start", incident_start]
-        if extra_args:
-            collect_extra += list(extra_args)
-        takes_common = bool(KINDS[evidence_kind].get("common"))
-        if collect_extra and not takes_common:
+            ioc_args += ["--incident-start", incident_start]
+        extra = list(extra_args or [])
+        kind = KINDS[evidence_kind]
+        takes_common = bool(kind.get("common"))
+        takes_iocs = takes_common or bool(kind.get("iocs"))
+        if ioc_args and not takes_iocs:
             log_lines.append(
                 f"note: {evidence_kind} ignores --iocs/--incident-start (its harness subcommand "
                 f"doesn't accept them)")
+        if extra and not takes_common:
+            log_lines.append(f"note: {evidence_kind} ignores the extra scan options {extra}")
+        collect_extra = (ioc_args if takes_iocs else []) + (extra if takes_common else [])
 
         # HOME_NET: the case-level org-owned ranges (same source Suricata uses). Passed to the
         # harness so routable internal ranges (e.g. 214.28.0.0/16) are classified internal, not
@@ -388,8 +414,9 @@ def run_triage(
 
         # 1. primary collection/triage ------------------------------------------------
         prog.set("collect", 10, kind=evidence_kind, label=label)
-        subcmd, pre = KINDS[evidence_kind]["build"](label, str(evidence), cases_dir)
-        primary = pre + (collect_extra if takes_common else []) + llm
+        build_label = label if (host_label or not kind.get("auto_label")) else None
+        subcmd, pre = kind["build"](build_label, str(evidence), cases_dir)
+        primary = pre + collect_extra + llm
         if hn and takes_home_net:
             primary = primary + ["--home-net", *hn]   # nargs='*', kept last so it consumes only CIDRs
         _run_harness(harness, subcmd, primary, collect_timeout, log_lines,
@@ -412,7 +439,7 @@ def run_triage(
             prog.mark("sweep", "done")
         if run_ask:
             prog.set("ask", 60)
-            qset = "memory_linux" if evidence_kind == "memory" else "collected_files"
+            qset = kind.get("questions") or "collected_files"
             for cd in cases:
                 _run_harness(harness, "ask",
                              ["--input", str(cd), "--out", str(cd / "ask"), "--questions", qset] + llm,

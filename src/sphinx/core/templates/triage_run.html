@@ -13,6 +13,11 @@ this job.</p>
 <p>Place the evidence on the host under the evidence root (shown on the page) and give its path here.
 Large images and memory dumps are read in place — nothing is uploaded through the browser. A mounted
 read-only root is expected for disk/volume kinds.</p>
+<p><strong>Carbon Black EDR export:</strong> give the API script's <code>json_proc_docs</code> folder, its
+<code>CB_Query_Results.xlsx</code> workbook, or the whole run folder holding both (the JSON is used and the
+workbook copy of the same processes is skipped). Leave <em>Host label</em> empty to name the case from the
+hostname in the export (<code>&lt;host&gt;_cb</code>). IOC files and the incident start apply; the case's
+HOME_NET marks the organisation's routable ranges internal.</p>
 
 <h4>Stages</h4>
 <ul>
@@ -62,7 +67,7 @@ read-only root is expected for disk/volume kinds.</p>
 
     <div class="form-group">
       <label for="host_label">Host label <span class="text-muted">(optional)</span></label>
-      <input type="text" id="host_label" name="host_label" placeholder="defaults to the folder name"
+      <input type="text" id="host_label" name="host_label" placeholder="defaults to the folder name (Carbon Black: the hostname in the export)"
         style="padding:0.4rem; background:var(--bg-primary); border:1px solid var(--border); border-radius:var(--radius); color:var(--text-primary); width:100%;">
     </div>
 
